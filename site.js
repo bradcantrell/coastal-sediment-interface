@@ -399,21 +399,19 @@ registerBackend({
   title: 'Coastal Sediment Interface',
   // This site's step in the interface's guide (see THE GUIDE in index.html).
   guide: [
-    { id: 'xbeach', target: guideSection('export-xb', 'xb-status'), title: 'Export to XBeach', text:
-      `<p><b>xbeach</b> writes this beach and these waves as a case for XBeach, a model coastal engineers widely use to test storms against beaches and dunes, and downloads it as a ZIP. Inside are the ground, the wave conditions, a README, scripts to run it on Mac, Linux or Windows, and scene.json, which is this scene.</p>
+    { id: 'xbeach', target: () => [document.querySelector('#site-slot .sect-label'), document.getElementById('xb-status')], title: 'Export to XBeach', text:
+      `<p><b>export case</b> writes this beach and these waves as a case for XBeach, a model coastal engineers widely use to test storms against beaches and dunes, and downloads it as a ZIP. Inside are the ground, the wave conditions, a README, scripts to run it on Mac, Linux or Windows, and scene.json, which is this scene.</p>
        <p><b>run</b> is how many hours of storm to simulate. <b>morfac</b> speeds up the beach change, so a short run stands for a longer one. At 10, each hour of waves changes the beach as much as ten would. The line underneath says whether the case has been exported.</p>` },
   ],
   mount(slot) {
     // The sidebar is a flex column with a gap; the slot is a plain block, so this keeps the
     // rows spaced the way the rest of the sidebar is.
     slot.innerHTML = '<div style="display:flex;flex-direction:column;gap:5px;">' + `
-<div class="sect-label">export <button class="reset-btn" id="export-xb">xbeach</button></div>
+<div class="sect-label">export · xbeach</div>
 <div class="ctrl-row"><label>run <span class="val" id="xb-dur-val">6 h</span></label><input type="range" id="xb-dur" min="1" max="48" value="6" step="1"></div>
 <div class="ctrl-row"><label>morfac <span class="val" id="xb-mf-val">10</span></label><input type="range" id="xb-mf" min="1" max="50" value="10" step="1"></div>
-<div id="xb-status" style="font-size:9px;color:rgba(140,200,255,0.65);line-height:1.5;margin:3px 0 3px 0;">case not exported</div>
+<div class="export-row"><button id="export-xb" class="export-btn">⬇ export case</button><div id="xb-status" class="export-info">XBeach case of this beach and these waves, as a ZIP (case not exported yet)</div></div>
 ` + '</div>';
-    const xb = document.getElementById('export-xb');
-    xb.style.width = 'auto'; xb.style.marginBottom = '0';
     document.getElementById('xb-dur').addEventListener('input', function(){
       xbHours = parseFloat(this.value);
       document.getElementById('xb-dur-val').textContent = xbHours.toFixed(0) + ' h';

@@ -410,7 +410,8 @@ registerBackend({
 <div class="sect-label">export · xbeach</div>
 <div class="ctrl-row"><label>run <span class="val" id="xb-dur-val">6 h</span></label><input type="range" id="xb-dur" min="1" max="48" value="6" step="1"></div>
 <div class="ctrl-row"><label>morfac <span class="val" id="xb-mf-val">10</span></label><input type="range" id="xb-mf" min="1" max="50" value="10" step="1"></div>
-<div class="export-row"><button id="export-xb" class="export-btn">⬇ export case</button><div id="xb-status" class="export-info">XBeach case of this beach and these waves, as a ZIP (case not exported yet)</div></div>
+<div class="export-row"><button id="export-xb" class="export-btn">⬇ export case</button><div class="export-info">XBeach · .zip</div></div>
+<div id="xb-status" style="font-size:9px;color:rgba(140,200,255,0.65);line-height:1.5;"></div>
 ` + '</div>';
     document.getElementById('xb-dur').addEventListener('input', function(){
       xbHours = parseFloat(this.value);

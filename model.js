@@ -1663,8 +1663,7 @@ function coastalStep() {
 // the model says the waves do, and leave a gap where it has no waves (behind a structure, on
 // land). They move on the model clock at the peak period, the clock the grains sway on.
 let showWaves = true, smoothWash = true;
-const CREST_SCALE = 4;                 // px of canvas per pixel of the crest image
-let crestPhase = null, crestAmp = null, crestBreak = null, crestCanvas = null, crestImg = null;
+let crestPhase = null, crestAmp = null, crestBreak = null;
 
 function waveCrestField() {
   const N = (NX + 2) * (NY + 2);
@@ -1695,45 +1694,227 @@ function waveCrestField() {
   return { phase: crestPhase, amp: crestAmp, brk: crestBreak, dxm, dym };
 }
 
-function drawWaveCrests() {
-  if (!showWaves) return 0;
-  waveCrestField();
-  const cw = Math.ceil(width / CREST_SCALE), ch = Math.ceil(height / CREST_SCALE);
-  if (!crestCanvas || crestCanvas.width !== cw || crestCanvas.height !== ch) {
-    crestCanvas = document.createElement('canvas'); crestCanvas.width = cw; crestCanvas.height = ch;
-    crestImg = crestCanvas.getContext('2d').createImageData(cw, ch);
-  }
-  const px = crestImg.data, wt = simTime * 2 * Math.PI / conditions.Tp;
-  const sx = CREST_SCALE / cellW, sy = CREST_SCALE / cellH;
-  let lit = 0;
-  for (let y = 0; y < ch; y++) {
-    const fy = y * sy, j0 = Math.min(NY, Math.floor(fy)), ty = fy - j0;
-    for (let x = 0; x < cw; x++) {
-      const fx = x * sx, i0 = Math.min(NX, Math.floor(fx)), tx = fx - i0;
-      const a = IX(i0, j0), b = IX(i0 + 1, j0), c = IX(i0, j0 + 1), d = IX(i0 + 1, j0 + 1);
-      const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
-      const A = crestAmp[a] * w00 + crestAmp[b] * w10 + crestAmp[c] * w01 + crestAmp[d] * w11;
-      const o = (y * cw + x) * 4;
-      if (A < 0.01) { px[o + 3] = 0; continue; }
-      const P = crestPhase[a] * w00 + crestPhase[b] * w10 + crestPhase[c] * w01 + crestPhase[d] * w11;
-      const B = crestBreak[a] * w00 + crestBreak[b] * w10 + crestBreak[c] * w01 + crestBreak[d] * w11;
-      const cs = Math.cos(P - wt), c1 = cs > 0 ? cs : 0, c2 = c1 * c1, c4 = c2 * c2, crest = c4 * c4 * c1;
-      let foam = 0;
-      if (B > 0.01) {
-        const f = Math.cos(P - wt - 0.5), f1 = f > 0 ? f : 0, sp = Math.sin(x * 12.9898 + y * 78.233 + wt * 3);
-        foam = Math.min(1, 0.9 * B * f1 * f1 * f1 * (0.6 + 0.4 * sp * sp));
+// The crests are drawn as lines (Brad 2026-12-03: the soft quarter-resolution bands did not read): each crest
+// is a contour of the phase field at the current crest phase, traced by marching squares on the model grid
+// and stroked crisp at the screen's own resolution, a faint wide glow under a fine core, both brighter and
+// heavier where the waves are higher. Where the model says they break the crest turns white and rough, and
+// foam trails behind it as broken lines a little seaward, fading. Cells without waves (land, a structure's
+// lee) end the line, so crests stop there rather than smearing across.
+const CREST_STYLE = {
+  glow: [110, 190, 235], core: [190, 230, 252], foam: [242, 248, 255],
+  // the back of each crest: phase behind it (rad, negative = seaward) and alpha, so the face is sharp on the
+  // shoreward side and fades behind, the way a swell catches the light
+  back: Array.from({ length: 9 }, (_, b) => [-0.09 * (b + 1), 0.30 * Math.pow(1 - (b + 1) / 10, 1.6)]),
+  foamTrail: [[-0.30, 0.60], [-0.62, 0.40], [-1.00, 0.24], [-1.45, 0.12]],
+};
+
+// one pass over the grid for the contours phase == wt + 2πn; returns [x0, y0, x1, y1, amp, brk, gx, gy] in grid
+// units, where (gx, gy) is the phase gradient in the cell (radians per cell). The lines drawn behind a crest
+// are this segment moved down the gradient, so they cost per segment rather than another pass per line.
+function crestSegments(f, wt) {
+  const P = f.phase, A = f.amp, B = f.brk, TWO = 2 * Math.PI, out = [];
+  const cx = [0, 1, 1, 0], cy = [0, 0, 1, 1], ph = [0, 0, 0, 0], xs = [], ys = [];
+  for (let j = 0; j <= NY; j++) for (let i = 0; i <= NX; i++) {
+    const q0 = IX(i, j), q1 = IX(i + 1, j), q2 = IX(i + 1, j + 1), q3 = IX(i, j + 1);
+    if (A[q0] < 0.01 || A[q1] < 0.01 || A[q2] < 0.01 || A[q3] < 0.01) continue;
+    ph[0] = P[q0]; ph[1] = P[q1]; ph[2] = P[q2]; ph[3] = P[q3];
+    const lo = Math.min(ph[0], ph[1], ph[2], ph[3]), hi = Math.max(ph[0], ph[1], ph[2], ph[3]);
+    const n0 = Math.ceil((lo - wt) / TWO);
+    if (wt + TWO * n0 > hi) continue;
+    const amp = (A[q0] + A[q1] + A[q2] + A[q3]) / 4, brk = (B[q0] + B[q1] + B[q2] + B[q3]) / 4;
+    const gx = (ph[1] - ph[0] + ph[2] - ph[3]) / 2, gy = (ph[3] - ph[0] + ph[2] - ph[1]) / 2;
+    for (let n = n0; wt + TWO * n <= hi; n++) {
+      const level = wt + TWO * n; xs.length = 0; ys.length = 0;
+      for (let c = 0; c < 4; c++) {
+        const d = (c + 1) & 3, p0 = ph[c] - level, p1 = ph[d] - level;
+        if ((p0 < 0) !== (p1 < 0)) { const t = p0 / (p0 - p1); xs.push(i + cx[c] + (cx[d] - cx[c]) * t); ys.push(j + cy[c] + (cy[d] - cy[c]) * t); }
       }
-      const v = Math.min(1, crest * A * 0.6 + 0.1 * A * (0.5 + 0.5 * cs));
-      px[o] = 160 + 75 * foam; px[o + 1] = 225 + 20 * foam; px[o + 2] = 235 + 20 * foam;
-      px[o + 3] = 255 * Math.min(1, v + foam);
-      if (v + foam > 0.3) lit++;
+      if (xs.length >= 2) out.push([xs[0], ys[0], xs[1], ys[1], amp, brk, gx, gy]);
+      if (xs.length === 4) out.push([xs[2], ys[2], xs[3], ys[3], amp, brk, gx, gy]);
     }
   }
-  crestCanvas.getContext('2d').putImageData(crestImg, 0, 0);
-  const g = drawingContext;
-  g.save(); g.globalCompositeOperation = 'screen'; g.imageSmoothingEnabled = true;
-  g.drawImage(crestCanvas, 0, 0, width, height); g.restore();
+  return out;
+}
+
+// slow variation along each crest (0.55..1), so swell reads as sets of crests rather than ruled lines
+function crestVary(y, x, t) {
+  return 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(y * 0.11 + x * 0.013 + t * 0.21) * Math.sin(y * 0.047 - t * 0.13 + 1.7));
+}
+
+function drawWaveCrests() {
+  if (!showWaves) return 0;
+  const f = waveCrestField(), wt = simTime * 2 * Math.PI / conditions.Tp;
+  const g = drawingContext, sx = cellW, sy = cellH, NB = 16;
+  const segs = crestSegments(f, wt);
+  // each bucket is a flat list of x0, y0, x1, y1 in canvas pixels, stroked as one path
+  const mk = (n) => Array.from({ length: n }, () => []);
+  const P = { glow: mk(NB), core: mk(NB), foam: mk(NB), back: CREST_STYLE.back.map(() => mk(NB)), trail: mk(CREST_STYLE.foamTrail.length) };
+  const strokeList = (L) => { if (!L.length) return; g.beginPath(); for (let q = 0; q < L.length; q += 4) { g.moveTo(L[q], L[q + 1]); g.lineTo(L[q + 2], L[q + 3]); } g.stroke(); };
+  let lit = 0;
+  for (const s of segs) {
+    const k = Math.min(NB - 1, Math.floor(s[4] * crestVary(s[1], s[0], simTime) * NB));
+    const X0 = s[0] * sx, Y0 = s[1] * sy, X1 = s[2] * sx, Y1 = s[3] * sy;
+    P.glow[k].push(X0, Y0, X1, Y1); (s[5] > 0.5 ? P.foam[k] : P.core[k]).push(X0, Y0, X1, Y1); lit++;
+    // a phase offset dp sits dp / |g|^2 * g away (grid units) down the gradient
+    const g2 = s[6] * s[6] + s[7] * s[7]; if (g2 < 1e-6) continue;
+    const ux = s[6] / g2, uy = s[7] / g2;
+    if (s[5] <= 0.5) {
+      CREST_STYLE.back.forEach(([dp], b) => { const ox = dp * ux * sx, oy = dp * uy * sy; P.back[b][k].push(X0 + ox, Y0 + oy, X1 + ox, Y1 + oy); });
+    } else {
+      // foam: broken, a piece kept or dropped by a hash of where it is, nudged off the line, thinning behind
+      CREST_STYLE.foamTrail.forEach(([dp], t) => {
+        const h = Math.sin((s[0] + s[2]) * 12.9898 + (s[1] + s[3]) * 78.233 + t * 37.7) * 43758.5453, r = h - Math.floor(h);
+        if (r > 0.75 - 0.12 * t) return;
+        const jx = (r - 0.35) * 0.6, u0 = (r * 7) % 1 * 0.5, u1 = u0 + 0.15 + (r * 13) % 1 * 0.35;
+        const ox = (dp * ux + jx) * sx, oy = dp * uy * sy;
+        P.trail[t].push(X0 + (X1 - X0) * u0 + ox, Y0 + (Y1 - Y0) * u0 + oy, X0 + (X1 - X0) * u1 + ox, Y0 + (Y1 - Y0) * u1 + oy);
+      });
+    }
+  }
+  const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(3)})`;
+  g.save(); g.globalCompositeOperation = 'screen'; g.lineCap = 'butt'; g.setLineDash([]); g.lineJoin = 'round';
+  for (let k = 0; k < NB; k++) {
+    const A = (k + 0.5) / NB;
+    g.lineWidth = 9 + 7 * A; g.strokeStyle = rgba(CREST_STYLE.glow, 0.03 + 0.07 * A); strokeList(P.glow[k]);
+    CREST_STYLE.back.forEach(([, al], b) => { g.lineWidth = 3.2; g.strokeStyle = rgba(CREST_STYLE.core, al * (0.25 + 0.75 * A)); strokeList(P.back[b][k]); });
+    g.lineWidth = 1.0 + 1.8 * A; g.strokeStyle = rgba(CREST_STYLE.core, 0.25 + 0.65 * A); strokeList(P.core[k]);
+    g.lineWidth = 2.4 + 2.6 * A; g.strokeStyle = rgba(CREST_STYLE.foam, 0.6 + 0.4 * A); strokeList(P.foam[k]);
+  }
+  g.lineCap = 'round';
+  CREST_STYLE.foamTrail.forEach(([, al], t) => {
+    g.lineWidth = 1.8 - 0.25 * t; g.strokeStyle = rgba(CREST_STYLE.foam, al); strokeList(P.trail[t]);
+  });
+  g.restore();
   return lit;
+}
+
+// The wave diagram (Brad 2026-12-03), a drawing laid over the crests, its own toggle: wave rays traced from
+// offshore along the model's wave direction until the wave breaks or meets land, the breaker line where each
+// row first breaks, the shoreline, the surf zone between them hatched, the height at a few points along the
+// middle ray, and one wavelength offshore drawn as a dimension. Everything is read from the wave field the
+// model already solves; nothing here changes it.
+let showDiagram = false;
+const DIAG = { ink: [232, 190, 120], ray: [200, 225, 240], rays: 7, font: "11px 'Courier New', monospace" };
+
+function traceRay(j0, dxm, dym, x0 = 1) {
+  // half a cell at a time along the local wave direction; returns [[i, j, H, breaking, stopped], ...]
+  const pts = [];
+  let x = x0, y = j0;
+  for (let n = 0; n < 4 * (NX + NY); n++) {
+    const i = Math.round(x), j = Math.round(y);
+    if (i < 1 || i > NX || j < 1 || j > NY) break;
+    const idx = IX(i, j);
+    if (solid[idx] || waveDepth[idx] <= 0.05 || waveH[idx] <= 1e-3) { pts.push([x, y, 0, 1, true]); break; }
+    pts.push([x, y, waveH[idx], waveBreaking[idx] ? 1 : 0, false]);
+    const a = waveAngle[idx], step = 0.5 * Math.min(dxm, dym);
+    x += Math.cos(a) * step / dxm; y += Math.sin(a) * step / dym;
+  }
+  return pts;
+}
+
+function drawWaveDiagram() {
+  const g = drawingContext, sx = cellW, sy = cellH;
+  const dxm = cellW * (REACH_CROSSSHORE / Math.max(width, 1)), dym = cellH * (REACH_ALONGSHORE / Math.max(height, 1));
+  const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+  g.save(); g.globalCompositeOperation = 'source-over'; g.lineCap = 'round'; g.lineJoin = 'round'; g.font = DIAG.font;
+  // breaker line and shoreline, one point per row
+  const brk = [], shore = [];
+  for (let j = 1; j <= NY; j++) {
+    let ib = -1, is = -1;
+    for (let i = 1; i <= NX; i++) {
+      const idx = IX(i, j);
+      if (ib < 0 && waveBreaking[idx]) ib = i;
+      if (depthAt(i, j) <= 0.05) { is = i; break; }
+    }
+    brk.push(ib > 0 ? [ib, j] : null); shore.push(is > 0 ? [is, j] : null);
+  }
+  // the surf zone, hatched between the two
+  g.strokeStyle = rgba(DIAG.ink, 0.13); g.lineWidth = 1; g.beginPath();
+  for (let r = 0; r < brk.length; r += 2) {
+    const b = brk[r], s = shore[r]; if (!b || !s || s[0] <= b[0]) continue;
+    const y = (b[1] + 0.5) * sy;
+    for (let x = b[0] * sx; x < s[0] * sx; x += 9) { g.moveTo(x, y - 3); g.lineTo(x + 6, y + 3); }
+  }
+  g.stroke();
+  const polyline = (P, dash, col, w) => {
+    g.beginPath(); let on = false;
+    for (const q of P) { if (!q) { on = false; continue; } const X = (q[0] + 0.5) * sx, Y = (q[1] + 0.5) * sy; if (on) g.lineTo(X, Y); else g.moveTo(X, Y); on = true; }
+    g.strokeStyle = 'rgba(8,8,16,0.7)'; g.lineWidth = w + 2.5; g.stroke();
+    g.setLineDash(dash); g.strokeStyle = col; g.lineWidth = w; g.stroke(); g.setLineDash([]);
+  };
+  polyline(brk, [7, 4], rgba(DIAG.ink, 0.95), 1.6);
+  polyline(shore, [], rgba(DIAG.ink, 0.7), 1.2);
+  // rays
+  // seeds spread so the rays arrive evenly along the shore: a trial ray from the middle gives the drift
+  // alongshore, the seeds shift against it, and a seed that would start beyond the top or bottom edge starts
+  // on that edge instead, where its ray enters the reach
+  const trial = traceRay((NY + 1) / 2, dxm, dym), tEnd = trial[trial.length - 1];
+  const drift = tEnd ? (tEnd[1] - (NY + 1) / 2) : 0, slope = tEnd && tEnd[0] > 1.5 ? drift / (tEnd[0] - 1) : 0;
+  const rays = [];
+  for (let r = 0; r < DIAG.rays; r++) {
+    let j0 = 1 + (NY - 1) * (r + 0.5) / DIAG.rays - drift, x0 = 1;
+    if (j0 < 1 && slope > 0) { x0 = 1 + (1 - j0) / slope; j0 = 1; }
+    else if (j0 > NY && slope < 0) { x0 = 1 + (NY - j0) / slope; j0 = NY; }
+    if (x0 < NX) rays.push(traceRay(j0, dxm, dym, x0));
+  }
+  for (const pts of rays) {
+    if (pts.length < 2) continue;
+    // a dark casing under a light core, so the ray reads over the sand and the trails
+    g.beginPath();
+    pts.forEach((p, k) => { const X = p[0] * sx, Y = p[1] * sy; if (k) g.lineTo(X, Y); else g.moveTo(X, Y); });
+    g.strokeStyle = 'rgba(8,8,16,0.7)'; g.lineWidth = 3; g.stroke();
+    g.strokeStyle = rgba(DIAG.ray, 0.8); g.lineWidth = 1; g.setLineDash([5, 4]); g.stroke(); g.setLineDash([]);
+    // arrowheads every ~120 px along the ray
+    let acc = 0;
+    for (let k = 1; k < pts.length; k++) {
+      const X0 = pts[k - 1][0] * sx, Y0 = pts[k - 1][1] * sy, X1 = pts[k][0] * sx, Y1 = pts[k][1] * sy, d = Math.hypot(X1 - X0, Y1 - Y0);
+      acc += d;
+      if (acc > 120 && d > 0) {
+        acc = 0; const ux = (X1 - X0) / d, uy = (Y1 - Y0) / d;
+        g.fillStyle = rgba(DIAG.ray, 0.95); g.strokeStyle = 'rgba(8,8,16,0.7)'; g.lineWidth = 2; g.beginPath();
+        g.moveTo(X1 + ux * 5, Y1 + uy * 5); g.lineTo(X1 - ux * 4 - uy * 3.5, Y1 - uy * 4 + ux * 3.5); g.lineTo(X1 - ux * 4 + uy * 3.5, Y1 - uy * 4 - ux * 3.5); g.closePath(); g.stroke(); g.fill();
+      }
+    }
+  }
+  // labels: a small tick and the height at the start, the middle and the break of the middle ray
+  const label = (X, Y, text, col, align = 'left') => {
+    g.textAlign = align; g.textBaseline = 'middle';
+    g.lineWidth = 3; g.strokeStyle = 'rgba(8,8,16,0.85)'; g.strokeText(text, X, Y);
+    g.fillStyle = col; g.fillText(text, X, Y);
+  };
+  const mid = rays[Math.floor(DIAG.rays / 2)];
+  if (mid && mid.length > 4) {
+    const kb = mid.findIndex((p) => p[3] > 0.5 && !p[4]);
+    const marks = [Math.min(4, mid.length - 1), kb > 0 ? Math.floor(kb / 2) : Math.floor(mid.length / 2)];
+    if (kb > 0) marks.push(kb);
+    for (const k of marks) {
+      const p = mid[k]; if (!p || p[4]) continue;
+      const X = p[0] * sx, Y = p[1] * sy;
+      g.strokeStyle = rgba(DIAG.ink, 0.9); g.lineWidth = 1; g.beginPath(); g.moveTo(X, Y - 5); g.lineTo(X, Y + 5); g.stroke();
+      // the one at the break sits seaward of its tick, clear of the breaker line
+      if (k === kb) label(X - 6, Y - 12, `H ${p[2].toFixed(2)} m`, rgba(DIAG.ink, 0.95), 'right');
+      else label(X + 4, Y - 12, `H ${p[2].toFixed(2)} m`, rgba(DIAG.ink, 0.95));
+    }
+  }
+  // one wavelength offshore, as a dimension line along the middle ray's start
+  if (mid && mid.length > 2) {
+    const p = mid[1], idx = IX(Math.round(p[0]), Math.round(p[1])), h = waveDepth[idx];
+    if (h > 0.05) {
+      const L = 2 * Math.PI / wavenumberK(conditions.Tp, h), a = waveAngle[idx];
+      const X0 = p[0] * sx, Y0 = p[1] * sy + 40, X1 = X0 + Math.cos(a) * L / dxm * sx, Y1 = Y0 + Math.sin(a) * L / dym * sy;
+      g.strokeStyle = rgba(DIAG.ink, 0.8); g.lineWidth = 1; g.beginPath(); g.moveTo(X0, Y0); g.lineTo(X1, Y1);
+      const nx = -Math.sin(a) * 5, ny = Math.cos(a) * 5;
+      g.moveTo(X0 - nx, Y0 - ny); g.lineTo(X0 + nx, Y0 + ny); g.moveTo(X1 - nx, Y1 - ny); g.lineTo(X1 + nx, Y1 + ny); g.stroke();
+      label((X0 + X1) / 2, (Y0 + Y1) / 2 + 12, `L ${L.toFixed(0)} m  T ${conditions.Tp.toFixed(1)} s`, rgba(DIAG.ink, 0.95), 'center');
+    }
+  }
+  // names on the two lines, near the top
+  const firstOf = (P, from) => { for (let r = from; r < P.length; r++) if (P[r]) return P[r]; return null; };
+  const b0 = firstOf(brk, 4), s0 = firstOf(shore, 4);
+  if (b0) { const hb = HbAt[b0[1]]; label(b0[0] * sx - 6, (b0[1] + 0.5) * sy, `breaker line${hb > 0 ? '  Hb ' + hb.toFixed(2) + ' m' : ''}`, rgba(DIAG.ink, 0.95), 'right'); }
+  if (s0) label(s0[0] * sx + 6, (s0[1] + 0.5) * sy, 'shoreline', rgba(DIAG.ink, 0.8));
+  if (b0 && s0 && s0[0] > b0[0] + 3) label((b0[0] + s0[0]) / 2 * sx, (b0[1] + 6.5) * sy, 'surf zone', rgba(DIAG.ink, 0.7), 'center');
+  g.restore();
 }
 
 // Blur the blocks of the wash and the dry-beach ramp into one soft layer, in place.
@@ -1756,6 +1937,8 @@ function coastUpdateToggles() {
   const w = document.getElementById('toggle-waves'), m = document.getElementById('toggle-smooth');
   if (w) w.className = showWaves ? 'tg-on' : 'tg-off';
   if (m) m.className = smoothWash ? 'tg-on' : 'tg-off';
+  const d = document.getElementById('toggle-diagram');
+  if (d) d.className = showDiagram ? 'tg-on' : 'tg-off';
 }
 
 registerModel({
@@ -1860,7 +2043,7 @@ registerModel({
 <div class="ctrl-row"><label>erode thresh <span class="val" id="erosion-thresh-val">1.00</span></label><input type="range" id="erosion-thresh" min="0.2" max="3.0" value="1.0" step="0.01"></div>
 <div class="ctrl-row"><label>erode prob <span class="val" id="erosion-prob-val">0.02</span></label><input type="range" id="erosion-prob" min="0.005" max="0.1" value="0.02" step="0.005"></div>
 `,
-    toggles: `<button id="toggle-waves" class="tg-on">waves</button><button id="toggle-smooth" class="tg-on">smooth</button>`,
+    toggles: `<button id="toggle-waves" class="tg-on">waves</button><button id="toggle-diagram" class="tg-off">diagram</button><button id="toggle-smooth" class="tg-on">smooth</button>`,
     wire() {
       // ---- Coastal conditions
       const CP = {
@@ -1953,6 +2136,7 @@ registerModel({
       document.getElementById('erosion-prob').addEventListener('input', function(){erosionProb=parseFloat(this.value);document.getElementById('erosion-prob-val').textContent=erosionProb.toFixed(3);});
 
       document.getElementById('toggle-waves').addEventListener('click', function () { showWaves = !showWaves; coastUpdateToggles(); });
+      document.getElementById('toggle-diagram').addEventListener('click', function () { showDiagram = !showDiagram; coastUpdateToggles(); });
       document.getElementById('toggle-smooth').addEventListener('click', function () { smoothWash = !smoothWash; updateBedBuffer(); coastUpdateToggles(); });
       coastUpdateToggles();
 
@@ -1967,11 +2151,13 @@ registerModel({
   },
   help: '4 nourish',
   drawUnderlay: drawWaveCrests,
+  drawOverlay() { if (showDiagram) drawWaveDiagram(); },   // over the particles, so the trails do not hide it
   updateToggles: coastUpdateToggles,
   // Both toggles are saved with the scene, so the page opens the way it was left.
-  viewState() { return { waves: showWaves, smooth: smoothWash }; },
+  viewState() { return { waves: showWaves, diagram: showDiagram, smooth: smoothWash }; },
   applyViewState(v) {
     if (typeof v.waves === 'boolean') showWaves = v.waves;
+    if (typeof v.diagram === 'boolean') showDiagram = v.diagram;
     if (typeof v.smooth === 'boolean') smoothWash = v.smooth;
     coastUpdateToggles();
   },

@@ -1912,8 +1912,8 @@ if (process.env.PROBE) {
   // The toggles: both on when the page opens. waves draws the crests each frame and nothing
   // when off; smooth blurs the wash on every bed refresh and not when off.
   const onAtStart = app.run("showWaves === true && smoothWash === true");
-  const draws = () => app.run(`(() => { let n = 0; const g = drawingContext, d = g.drawImage; g.drawImage = () => { n++; };
-    const lit = model.drawUnderlay(); g.drawImage = d; return [n, lit]; })()`);
+  const draws = () => app.run(`(() => { let n = 0; const g = drawingContext, d = g.stroke; g.stroke = () => { n++; };
+    const lit = model.drawUnderlay(); g.stroke = d; return [n, lit]; })()`);
   const [nOn, litOn] = draws();
   app.run("showWaves = false"); const [nOff, litOff] = draws(); app.run("showWaves = true");
   const softens = () => app.run(`(() => { let n = 0; const s0 = softenBedSurface; softenBedSurface = () => { n++; return true; };
@@ -1929,7 +1929,7 @@ if (process.env.PROBE) {
     const ok = softenBedSurface(); bedSurface = b0; washScratch = null;
     return { ok, filter: scratch.filter, cleared: rec.cleared, drawn: rec.drawn }; })()`);
   const blurOk = blur.ok && /^blur\(\d+px\)$/.test(blur.filter) && blur.cleared === 1 && blur.drawn === 1;
-  check(onAtStart && nOn === 1 && litOn > 0 && nOff === 0 && litOff === 0 && sOn === 1 && sOff === 0 && blurOk,
+  check(onAtStart && nOn > 0 && litOn > 0 && nOff === 0 && litOff === 0 && sOn === 1 && sOff === 0 && blurOk,
         "waves and smooth are on when the page opens, waves draws crests only when on, smooth blurs the wash only when on",
         `on at start ${onAtStart}, crests drawn ${nOn} (lit ${litOn}) / off ${nOff}, wash softened ${sOn} / off ${sOff}, blur ${blur.filter}`);
   // Both are saved with the scene and put back from it.
@@ -1941,6 +1941,33 @@ if (process.env.PROBE) {
   const kp = JSON.parse(kept);
   check(kp.back[0] === false && kp.back[1] === false && kp.back2[0] === true && kp.back2[1] === false,
         "waves and smooth are saved with the scene and put back", kept);
+  // The wave diagram (2026-12-03): off when the page opens, drawn over the particles only when on, saved
+  // with the scene. Its rays step along the model's own wave direction and stop on land, at a structure
+  // or at the edge of the reach; its breaker line sits on each row's first breaking cell.
+  const dg = JSON.parse(app.run(`(() => {
+    const g = drawingContext, s0 = g.stroke; let n = 0; g.stroke = () => { n++; };
+    const off0 = showDiagram; model.drawOverlay(); const nOff = n;
+    showDiagram = true; n = 0; model.drawOverlay(); const nOn = n; g.stroke = s0;
+    const sc = captureScene(); showDiagram = false; applySavedScene(sc); const back = showDiagram; showDiagram = false;
+    const dxm = cellW * (REACH_CROSSSHORE / Math.max(width, 1)), dym = cellH * (REACH_ALONGSHORE / Math.max(height, 1));
+    let worst = 0, ends = 0, rays = 0;
+    for (const j0 of [10, 30, 50, 70]) {
+      const pts = traceRay(j0, dxm, dym); rays++;
+      for (let k = 1; k < pts.length; k++) {
+        const a = pts[k - 1], b = pts[k], idx = IX(Math.round(a[0]), Math.round(a[1]));
+        const ang = Math.atan2((b[1] - a[1]) * dym, (b[0] - a[0]) * dxm);
+        worst = Math.max(worst, Math.abs(ang - waveAngle[idx]));
+      }
+      const e = pts[pts.length - 1], i = Math.round(e[0]), j = Math.round(e[1]);
+      const edge = i < 1 || i > NX || j < 1 || j > NY || Math.round(e[0] + Math.cos(waveAngle[IX(i, j)]) * 0.5 * Math.min(dxm, dym) / dxm) > NX ||
+        Math.round(e[1] + Math.sin(waveAngle[IX(i, j)]) * 0.5 * Math.min(dxm, dym) / dym) > NY || Math.round(e[1] + Math.sin(waveAngle[IX(i, j)]) * 0.5 * Math.min(dxm, dym) / dym) < 1;
+      if (e[4] || edge) ends++;
+    }
+    return JSON.stringify({ off0, nOff, nOn, back, worst, ends, rays });
+  })()`));
+  check(dg.off0 === false && dg.nOff === 0 && dg.nOn > 0 && dg.back === true && dg.worst < 1e-6 && dg.ends === dg.rays,
+        "the wave diagram is off when the page opens, draws only when on, is saved with the scene, and its rays follow the model's wave direction to land, a structure or the edge",
+        JSON.stringify(dg));
   Object.assign(app.cond, { Hs: 1.20, Tp: 8.0, dirDeg: 0, spreadDeg: 0, waterLevel: 0 });
   app.resetMorph(); app.waveFieldStep();
 }

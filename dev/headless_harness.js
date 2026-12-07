@@ -1909,6 +1909,52 @@ if (process.env.PROBE) {
         `dφ offshore ${dphi(iOff).toFixed(3)} / inshore ${dphi(iIn).toFixed(3)} rad per cell (k·dx ${kdx(iOff).toFixed(3)} / ${kdx(iIn).toFixed(3)}), ` +
         `row offset ${rowStep.toFixed(4)} vs ${want.toFixed(4)}, dry cells clear ${dryOk}, height-scaled ${scaleOk}, through a structure Δφ ${(after - before).toFixed(3)} rad`);
 
+  // Diffraction behind a semi-infinite breakwater (2026-12-06). The waves march with Mase's (2001)
+  // energy balance diffraction term, kappa 2.5. The reference is built as Goda's random-wave
+  // diffraction diagrams were: the Fresnel (knife-edge) solution for each component, energy-summed over a
+  // Bretschneider-Mitsuyasu spectrum (T1/3 8 s) and Mitsuyasu spreading. Constant 8 m depth, the
+  // breakwater across half the reach, Kd = H / H0 two and four wavelengths behind it, from 50 m into the
+  // shadow to 24 m on the open side. The model's spread of 24 and 16 degrees against Smax 10 and 25 (the
+  // same directional width), and no spread against swell (Smax 75) inside the lee. A monochromatic
+  // Sommerfeld solution is not the reference: an energy model reads 0.71 on the shadow line by
+  // construction, where Sommerfeld's phase-resolved wave reads 0.5.
+  {
+    const fresnelKd = (x) => { const n = 400, h = x / n; let c = 0, sn = 0;
+      for (let q = 0; q <= n; q++) { const t = q * h, w = (q === 0 || q === n) ? 1 : (q % 2 ? 4 : 2); c += w * Math.cos(Math.PI * t * t / 2); sn += w * Math.sin(Math.PI * t * t / 2); }
+      const re = c * h / 3 + 0.5, im = -(sn * h / 3 + 0.5); return Math.hypot((re - im) / 2, (re + im) / 2); };
+    const kOf = (T, h) => { let k = 4 * Math.PI * Math.PI / (9.81 * T * T); for (let q = 0; q < 60; q++) k = (2 * Math.PI / T) ** 2 / (9.81 * Math.tanh(k * h)); return k; };
+    const memo = new Map(), kdF = (sg) => { const q = Math.round(sg * 100) / 100; if (!memo.has(q)) memo.set(q, fresnelKd(q)); return memo.get(q); };
+    const kdRandom = (x, y, Smax) => { const T13 = 8, fp = 1 / (1.05 * T13); let num = 0, den = 0;
+      for (let a = 0; a < 30; a++) { const f = fp * (0.5 + 2.5 * a / 29), Sf = Math.pow(T13 * f, -5) * Math.exp(-1.03 * Math.pow(T13 * f, -4)), k = kOf(1 / f, 8), sp = Smax * Math.pow(f / fp, f <= fp ? 5 : -2.5);
+        for (let b = 0; b < 61; b++) { const th = -Math.PI / 2 + Math.PI * b / 60, wgt = Sf * Math.pow(Math.cos(th / 2), 2 * sp);
+          const xp = x * Math.cos(th) + y * Math.sin(th), yp = y * Math.cos(th) - x * Math.sin(th), kd = xp > 0 ? kdF(yp * Math.sqrt(k / (Math.PI * xp))) : 1;
+          num += wgt * kd * kd; den += wgt; } }
+      return Math.sqrt(num / den); };
+    const run = (spread) => JSON.parse(app.run(`(() => {
+      const d0 = depthAt, s0 = solid.slice(), c0 = Object.assign({}, conditions);
+      depthAt = () => 8; Object.assign(conditions, { spreadDeg: ${spread}, dirDeg: 0, Hs: 1, Tp: 8 });
+      solid.fill(0); for (let j = 1; j < 45; j++) solid[IX(20, j)] = 1;
+      const comps = buildComponents(); waveHComp = comps.map(() => new Float32Array(SIZE)); waveDirS.fill(0); waveDirC.fill(0);
+      comps.forEach((c, n) => transformComponent(n, c));
+      const H = new Float64Array(SIZE); let ws = 0;
+      comps.forEach((c, n) => { ws += c.weight; for (let q = 0; q < SIZE; q++) H[q] += c.weight * waveHComp[n][q] ** 2; });
+      const out = { H: Array.from(H, v => Math.sqrt(v / ws)), k: wavenumberK(8, 8), dxm: cellW * (REACH_CROSSSHORE / width), dym: cellH * (REACH_ALONGSHORE / height), W: NX + 2 };
+      depthAt = d0; solid.set(s0); Object.assign(conditions, c0); waveFieldStep();
+      return JSON.stringify(out); })()`));
+    const worst = [], rows = [];
+    for (const [spread, sm, lee] of [[24, 10, false], [16, 25, false], [0, 75, true]]) {
+      const r = run(spread), L = 2 * Math.PI / r.k; let w = 0;
+      for (const nL of [2, 4]) { const i = 20 + Math.round(nL * L / r.dxm), x = (i - 20) * r.dxm;
+        for (const dj of [-12, -8, -5, -1, 2, 5]) { if (lee && dj > -1) continue; const j = 45 + dj, y = (j - 44.5) * r.dym;
+          w = Math.max(w, Math.abs(r.H[i + j * r.W] - kdRandom(x, y, sm))); } }
+      const line = r.H[(20 + Math.round(2 * L / r.dxm)) + 45 * r.W];
+      worst.push(w); rows.push(`spread ${spread} vs Smax ${sm}: worst ${w.toFixed(3)}, shadow line ${line.toFixed(2)}`);
+    }
+    check(worst[0] < 0.1 && worst[1] < 0.1 && worst[2] < 0.1,
+          "waves diffract into a breakwater's lee as the random-wave diffraction diagrams do (Fresnel per component over a Mitsuyasu spectrum), within 0.1 in Kd",
+          rows.join('; '));
+  }
+
   // The toggles: both on when the page opens. waves draws the crests each frame and nothing
   // when off; smooth blurs the wash on every bed refresh and not when off.
   const onAtStart = app.run("showWaves === true && smoothWash === true");

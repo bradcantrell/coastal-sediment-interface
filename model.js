@@ -351,11 +351,24 @@ function buildComponents() {
 
 
 /**
- * March one component shoreward down every column.
- * State carried from cell to cell: H, theta, k, Cg.
+ * March one component shoreward, all alongshore rows together, one cross-shore column at a time.
+ * State carried per row: H, theta, k, Cg.
+ *
+ * Each step: refraction (Snell, alongshore wavenumber kept) and shoaling (energy flux kept) along the
+ * row, Battjes and Janssen breaking; then the energy moves alongshore, carried with the waves'
+ * direction (upwind, tan(theta) dx / dy of a row per step) and spread by diffraction, Mase's (2001)
+ * energy balance term with kappa = 2.5,
+ *     d(E Cg cos theta)/dx = kappa / (2 omega) [ d/dy( C Cg cos^2 theta dE/dy ) - 1/2 C Cg cos^2 theta d2E/dy2 ],
+ * solved implicitly across the rows (the explicit step would need dx far shorter than a cell).
+ * Land and structures absorb: their cells hold no energy, so behind a structure the march starts
+ * from nothing and diffraction fills the lee in from its sides.
+ * (Brad 2026-12-06, stage 3 of the wave drawing work. Until then each row marched on its own and
+ * skipped a structure's cells, so the waves came out behind it at full height: no shadow at all.)
  */
+const DIFFRACTION_KAPPA = 2.5;
+let diffractionOn = true;
 function transformComponent(ci, comp) {
-  const T = comp.Tp;
+  const T = comp.Tp, w = 2 * Math.PI / T;
   const out = waveHComp[ci];
   out.fill(0);
   if (ci === 0) {
@@ -363,60 +376,89 @@ function transformComponent(ci, comp) {
     waveK.fill(0); waveKT = T;
   }
 
-  // Cross-shore step length in metres (marching is +x, from offshore to dune).
+  // Step lengths in metres (marching is +x, from offshore to dune; rows are y).
   const dxm = cellW * (REACH_CROSSSHORE / Math.max(width, 1));
-  const sin0 = Math.max(-0.999, Math.min(0.999,
-                 Math.sin(comp.dirDeg * Math.PI / 180)));
+  const dym = cellH * (REACH_ALONGSHORE / Math.max(height, 1));
+  const sin0 = Math.max(-0.999, Math.min(0.999, Math.sin(comp.dirDeg * Math.PI / 180)));
 
-  for (let j = 1; j <= NY; j++) {          // one march per alongshore row
-    let hPrev  = Math.max(depthAt(1, j), 0.05);
-    let kPrev  = wavenumberK(T, hPrev);
-    let CgPrev = groupVelocity(T, hPrev);
-    let thPrev = Math.asin(sin0);
-    let Hprev  = comp.Hs;
+  const R = NY + 2;
+  const Hp = new Float64Array(R), thp = new Float64Array(R), kp = new Float64Array(R), Cgp = new Float64Array(R);
+  const E = new Float64Array(R), wet = new Uint8Array(R), hh = new Float64Array(R), kk = new Float64Array(R), th = new Float64Array(R), Cgc = new Float64Array(R);
+  const a = new Float64Array(R), b = new Float64Array(R), c = new Float64Array(R), d = new Float64Array(R);
+  for (let j = 1; j <= NY; j++) {
+    const h0 = Math.max(depthAt(1, j), 0.05);
+    kp[j] = wavenumberK(T, h0); Cgp[j] = groupVelocity(T, h0); thp[j] = Math.asin(sin0); Hp[j] = comp.Hs;
+  }
 
-    for (let i = 1; i <= NX; i++) {        // shoreward march
-      const idx = IX(i, j);
-      const h = depthAt(i, j);
-
-      if (h <= 0.05 || solid[idx]) { out[idx] = 0; continue; }
-
-      const k  = wavenumberK(T, h, kPrev);
+  for (let i = 1; i <= NX; i++) {          // shoreward, one column at a time
+    // 1. along each row: refraction, shoaling, breaking
+    for (let j = 1; j <= NY; j++) {
+      const idx = IX(i, j), h = depthAt(i, j);
+      if (h <= 0.05 || solid[idx]) { wet[j] = 0; E[j] = 0; continue; }
+      wet[j] = 1; hh[j] = h;
+      const k = wavenumberK(T, h, kp[j]);
       if (ci === 0) waveK[idx] = k;
       const Cg = groupVelocity(T, h, k);
-
-      // refraction: alongshore (y) wavenumber k*sin(theta) conserved
-      let sinT = Math.sin(thPrev) * (kPrev / k);
-      sinT = Math.max(-0.999, Math.min(0.999, sinT));
-      const th = Math.asin(sinT);
-
-      const fluxPrev = Math.max(CgPrev * Math.cos(thPrev), 1e-6);
-      const flux     = Math.max(Cg * Math.cos(th), 1e-6);
-      let H = Hprev * Math.sqrt(fluxPrev / flux);
-
-      const Hmax = breakerGamma * h;
-      const Hrms = H / Math.SQRT2;
+      let sinT = Math.max(-0.999, Math.min(0.999, Math.sin(thp[j]) * (kp[j] / k)));
+      const t = Math.asin(sinT);
+      const fluxPrev = Math.max(Cgp[j] * Math.cos(thp[j]), 1e-6), flux = Math.max(Cg * Math.cos(t), 1e-6);
+      let H = Hp[j] * Math.sqrt(fluxPrev / flux);
+      const Hmax = breakerGamma * h, Hrms = H / Math.SQRT2;
       if (Hrms > 1e-6) {
         const Qb = Math.exp(-Math.pow(Hmax / Hrms, 2));
-        const D  = 0.25 * RHO * GRAV * (1 / T) * Qb * Hmax * Hmax;
+        const D = 0.25 * RHO * GRAV * (1 / T) * Qb * Hmax * Hmax;
         if (D > 0) {
           // H is the significant height, so the energy is rho g H^2 / 16 (rho g Hrms^2 / 8).
           // It was rho g H^2 / 8, which took off half the energy Battjes and Janssen do
           // (2026-11-17 stress test, item 34).
-          const E  = RHO * GRAV * H * H / 16;
-          const dE = D * dxm / flux;
-          H = Math.sqrt(16 * Math.max(E - dE, 0) / (RHO * GRAV));
+          const En = RHO * GRAV * H * H / 16, dE = D * dxm / flux;
+          H = Math.sqrt(16 * Math.max(En - dE, 0) / (RHO * GRAV));
         }
       }
+      E[j] = H * H; kk[j] = k; th[j] = t; Cgc[j] = Cg;
+    }
+    if (diffractionOn) {
+      // 2. carried alongshore with the waves' direction: upwind, wet rows only
+      d.set(E);
+      for (let j = 1; j <= NY; j++) {
+        if (!wet[j]) continue;
+        const s = Math.tan(th[j]) * dxm / dym;              // rows crossed per step (|s| < 1 for |theta| < 50 deg here)
+        const up = s >= 0 ? j - 1 : j + 1, sa = Math.min(Math.abs(s), 1);
+        const Eu = (up >= 1 && up <= NY) ? (wet[up] ? d[up] : 0) : d[j];   // a dry or solid neighbour sends nothing
+        E[j] = d[j] + sa * (Eu - d[j]);
+      }
+      // 3. diffraction, implicit across the rows: E - r (E[j+1] - 2E + E[j-1]) = E_old
+      for (let j = 1; j <= NY; j++) {
+        if (!wet[j]) { a[j] = 0; b[j] = 1; c[j] = 0; d[j] = 0; continue; }
+        // Mase's term is kappa/(2 omega) [ d/dy(C Cg cos^2 dE/dy) - 1/2 C Cg cos^2 d2E/dy2 ]: with the
+        // coefficient smooth across a few rows, half of it; per unit of energy flux (Cg cos theta) and with
+        // C / omega = 1 / k, r = kappa cos(theta) dx / (4 k dy^2)
+        const r = DIFFRACTION_KAPPA * Math.cos(th[j]) * dxm / (4 * kk[j] * dym * dym);
+        // edges of the reach: no flux through them; a dry or solid neighbour holds no energy
+        const lo = j > 1, hi = j < NY;
+        a[j] = lo ? -r : 0; c[j] = hi ? -r : 0; b[j] = 1 + (lo ? r : 0) + (hi ? r : 0); d[j] = E[j];
+        if (lo && !wet[j - 1]) a[j] = 0;
+        if (hi && !wet[j + 1]) c[j] = 0;
+      }
+      // Thomas algorithm
+      for (let j = 2; j <= NY; j++) { const m = a[j] / b[j - 1]; b[j] -= m * c[j - 1]; d[j] -= m * d[j - 1]; }
+      E[NY] = d[NY] / b[NY];
+      for (let j = NY - 1; j >= 1; j--) E[j] = (d[j] - c[j] * E[j + 1]) / b[j];
+    }
+    // 4. write the column, cap at the breaker height, carry the state
+    for (let j = 1; j <= NY; j++) {
+      const idx = IX(i, j);
+      if (!wet[j]) { Hp[j] = 0; continue; }                 // behind land or a structure the march starts from nothing
+      let H = Math.sqrt(Math.max(E[j], 0));
+      const Hmax = breakerGamma * hh[j];
       if (H > Hmax) H = Hmax;
-
       out[idx] = H;
       // Longshore transport and the crests follow the energy-weighted mean direction of the
       // components. (Bin 0 alone, as it once was, is the weakest, most oblique edge of the
       // spread, which ran the drift the wrong way. 2026-11-17 stress test.)
       const e = comp.weight * H * H;
-      waveDirS[idx] += e * Math.sin(th); waveDirC[idx] += e * Math.cos(th);
-      Hprev = H; thPrev = th; kPrev = k; CgPrev = Cg;
+      waveDirS[idx] += e * Math.sin(th[j]); waveDirC[idx] += e * Math.cos(th[j]);
+      Hp[j] = H; thp[j] = th[j]; kp[j] = kk[j]; Cgp[j] = Cgc[j];
     }
   }
 }
@@ -1676,16 +1718,18 @@ function waveCrestField() {
   const ky = k0 * Math.sin(conditions.dirDeg * Math.PI / 180);
   let hmax = 1e-3;
   for (let j = 0; j <= NY + 1; j++) {
-    let ph = ky * j * dym, kp;
+    let ph = ky * j * dym, kp, cp = 1;
     for (let i = 0; i <= NX + 1; i++) {
       const idx = IX(i, j), h = waveDepth[idx], H = waveH[idx];
       if (h > 0.05 && H > 1e-3 && !solid[idx]) {
         const k = wavenumberK(T, h, kp); kp = k;
-        ph += k * Math.cos(waveAngle[idx]) * dxm;
+        cp = Math.cos(waveAngle[idx]); ph += k * cp * dxm;
         crestAmp[idx] = H; if (H > hmax) hmax = H;
       } else {
         crestAmp[idx] = 0;
-        if (solid[idx] && kp) ph += kp * dxm;   // the phase carries through a structure, so crests line up behind it
+        // the phase carries through a structure at the rate it had before it (k cos theta: at k alone the
+        // rows through it ran ahead and the crests stepped behind it), so crests line up behind it
+        if (solid[idx] && kp) ph += kp * cp * dxm;
       }
       crestPhase[idx] = ph; crestBreak[idx] = waveBreaking[idx] ? 1 : 0;
     }

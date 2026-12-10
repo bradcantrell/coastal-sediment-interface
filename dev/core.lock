@@ -1,5 +1,5 @@
 # Written by dev/sync_core.sh. Do not edit.
 source bradcantrell/sediment-interface
-commit 9df508eb29bb99a824fb76db35b777bca397c414
-sha256 cfe971df168ea270deaa48368d5b9c1d25d08b89eeab90e6635531a89c44d13e index.html
-sha256 c688bfee7bd27e79e376867848cc46a5223b663c832946a304a74b5175f0b863 dev/interface_harness.js
+commit 14dbf14e951adbc4714b642d1b8a8fad947ff3f6
+sha256 b7b6b2e36f298e0b9bbeb06448e09a965d90f92acce16847a0fcce9ff0f7a574 index.html
+sha256 0e851fe122121a2d6d28f424ebab6bbf555d59ca00a0f8a2f2c1d991555b719e dev/interface_harness.js

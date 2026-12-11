@@ -314,10 +314,40 @@ function groupVelocity(T, h, kKnown) {
 
 /** Bed elevation in metres (bed units are not metres). */
 function bedMeters(x, y) { return bedZ(x, y) * M_PER_BED_UNIT; }
+// The bed at the centre of bed cell q = gy * GW + gx, in bed units: what bedZ() returns there, without its
+// five bilinear lookups. At a cell centre each of them is the cell's own value, so this is the same number,
+// added in the same order. The bed step reads every cell every frame (2026-12-11 profile: the lookups were
+// 15% of the coast's time).
+// Where no bed is drawn the base is the default beach or an imported site, which does not change from frame
+// to frame: it is kept per cell (coastBaseCells(), called once at the start of a bed step) until the bed, the
+// canvas or the grain size the beach was built for changes.
+let baseCell = null, baseKey = '';
+function coastBaseCells() {
+  const key = drawnBedSig() + '|' + width + '|' + height + '|' + GW + '|' + GH + '|' + conditions.d50;
+  if (baseCell && baseCell.length === GW * GH && key === baseKey) return;
+  if (!baseCell || baseCell.length !== GW * GH) baseCell = new Float64Array(GW * GH);
+  baseKey = key;
+  for (let gy = 0; gy < GH; gy++) { const y = (gy + 0.5) * DEPO_CELL; for (let gx = 0; gx < GW; gx++) baseCell[gy * GW + gx] = userBedZ((gx + 0.5) * DEPO_CELL, y); }
+}
+function bedCellZ(q, x, y) {
+  const base = (userBedGrid && bedPoints.length >= 2) ? userBedGrid[q] : baseCell[q];
+  return base + (depoGrid ? depoGrid[q] : 0) + morphGrid[q] + longGrid[q] + (pickGrid ? pickGrid[q] : 0);
+}
 
 
 /** Still-water depth in metres at grid cell (i, j). Negative means dry land. */
-function depthAt(i, j) { return conditions.waterLevel - bedMeters(i * cellW, j * cellH); }
+// Inside a wave field step the bed does not change, and every component reads every cell's depth: the
+// depths are worked out once at the start of the step and read from there until it ends (2026-12-11
+// profile: the bed lookups were a third of the wave step).
+let _depthGrid = null, _depthOn = false;
+function depthAt(i, j) {
+  if (_depthOn) return _depthGrid[IX(i, j)];
+  return conditions.waterLevel - bedMeters(i * cellW, j * cellH);
+}
+function depthGridFill() {
+  if (!_depthGrid || _depthGrid.length !== SIZE) _depthGrid = new Float64Array(SIZE);
+  for (let j = 0; j <= NY + 1; j++) for (let i = 0; i <= NX + 1; i++) _depthGrid[IX(i, j)] = conditions.waterLevel - bedMeters(i * cellW, j * cellH);
+}
 
 
 /**
@@ -555,10 +585,12 @@ function waveFieldStep() {
   if (waveDirS.length !== SIZE) { waveDirS = new Float32Array(SIZE); waveDirC = new Float32Array(SIZE); }
   waveDirS.fill(0); waveDirC.fill(0);
 
-  for (let c = 0; c < waveComponents.length; c++) transformComponent(c, waveComponents[c]);
-
-  combineComponents();
-  applyField();
+  depthGridFill(); _depthOn = true;
+  try {
+    for (let c = 0; c < waveComponents.length; c++) transformComponent(c, waveComponents[c]);
+    combineComponents();
+    applyField();
+  } finally { _depthOn = false; }
   computeRunup();
 }
 
@@ -913,7 +945,7 @@ function morphologyStep(dtModel) {
       u: new Float64Array(GW), un: new Float64Array(GW), diag: new Float64Array(GW),
       mob: new Float64Array(GW), zr: new Float64Array(GW),
       low: new Float64Array(GW), up: new Float64Array(GW), rhs: new Float64Array(GW),
-      act: new Uint8Array(GW),
+      act: new Uint8Array(GW), colAny: new Uint8Array(GW),      // colAny: a column with a cell that can move along the shore
     };
   }
   if (!_morphScratch.Z || _morphScratch.Z.length !== GW * GH) {
@@ -924,9 +956,10 @@ function morphologyStep(dtModel) {
     Object.assign(_morphScratch, { cu: new Float64Array(n), cn: new Float64Array(n), cd: new Float64Array(n),
       cl: new Float64Array(n), cp: new Float64Array(n), cr: new Float64Array(n) });
   }
-  const { u, un, diag, low, up, rhs, act, mob, zr, Z, M, MB } = _morphScratch;
-  M.fill(0); MB.fill(0);
+  const { u, un, diag, low, up, rhs, act, mob, zr, Z, M, MB, colAny } = _morphScratch;
+  M.fill(0); MB.fill(0); colAny.fill(0);
   const R = coastMaterials();                        // how fast each cell's ground moves (MATERIALS)
+  coastBaseCells();
 
   for (let gy = 0; gy < GH; gy++) {
     const xShore = shoreRefAt(gy);
@@ -947,8 +980,15 @@ function morphologyStep(dtModel) {
     let any = false;
     for (let gx = 0; gx < GW; gx++) {
       const x = (gx + 0.5) * DEPO_CELL;
-      const z = bedZ(x, y) * M_PER_BED_UNIT;
+      const z = bedCellZ(gy * GW + gx, x, y) * M_PER_BED_UNIT;
       zr[gx] = z;
+      // A cell that cannot move (below the closure fade, or rock within the waves' reach) exchanges
+      // nothing across any face, so its departure from the target is never used: the target, a cube
+      // root a cell, is not worked out there. That is most of the grid (2026-12-11 profile: 16% of the step).
+      if (z <= reach) {
+        const fade0 = (CLOSURE_FADE_END * hClose - (conditions.waterLevel - z)) / ((CLOSURE_FADE_END - 0.5) * hClose);
+        if (fade0 <= 0 || R[gy * GW + gx] === 0) { u[gx] = 0; act[gx] = 1; mob[gx] = 0; any = true; continue; }
+      }
       const Y = (xShore - x) * xMPerPx - shift;
       const du0 = z - equilibriumZ(Y, stormNow, A, (xLive - x) * xMPerPx - shift);
       // Waves cut the bed only as high as they reach: WAVE_REACH_PER_HS x Hs above the live
@@ -976,6 +1016,7 @@ function morphologyStep(dtModel) {
       const solidHere = solid[IX(Math.min(NX + 1, Math.round(x / cellW)), Math.min(NY + 1, Math.round(y / cellH)))];
       M[gy * GW + gx] = (act[gx] && !solidHere && zr[gx] < reach && R[gy * GW + gx] > 0) ? 1 : 0;
       MB[gy * GW + gx] = act[gx] ? mob[gx] : 0;
+      if (M[gy * GW + gx] && mob[gx] > 0) colAny[gx] = 1;
     }
 
     // Implicit tridiagonal: (I - r*L) u_new = u. The exchange across each face is weighted by
@@ -1096,6 +1137,7 @@ function morphologyStep(dtModel) {
   const ry = ALONG_D_FACTOR * (D / (1 - POR)) * dtModel / (dy * dy);
   const { cu, cn, cd, cl, cp, cr } = _morphScratch;
   for (let gx = 0; gx < GW; gx++) {
+    if (!colAny[gx]) continue;                 // nothing in this column can move: deep water, the dune
     let any = false;
     for (let gy = 0; gy < GH; gy++) {
       const q = gy * GW + gx;
@@ -1467,11 +1509,12 @@ function applyLongshore(dtModel) {
   // the shoreline: downdrift of a groyne the bed was dug down metres while the shore stood.)
   const hClose = closureDepthM(), top = conditions.waterLevel + BERM_TOP_M;
   const R = coastMaterials();
+  coastBaseCells();
   const band0 = new Int32Array(GH).fill(-1), band1 = new Int32Array(GH).fill(-1);
   for (let gy = 0; gy < GH; gy++) {
     const y = (gy + 0.5) * DEPO_CELL;
     for (let gx = 0; gx < GW; gx++) {
-      const z = bedMeters((gx + 0.5) * DEPO_CELL, y);
+      const z = bedCellZ(gy * GW + gx, (gx + 0.5) * DEPO_CELL, y) * M_PER_BED_UNIT;
       if (band0[gy] < 0 && conditions.waterLevel - z <= hClose) band0[gy] = gx;
       if (band0[gy] >= 0 && z >= top) { band1[gy] = gx - 1; break; }
     }

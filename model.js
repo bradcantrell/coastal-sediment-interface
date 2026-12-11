@@ -1697,6 +1697,25 @@ const BED_Z_MAX = 170;                        // +8.5 m
 // WHAT THE INTERFACE ASKS OF THE MODEL
 // ─────────────────────────────────────────────
 // The whole bed surface: where the bed has moved, the dry beach, and contours.
+// An imported site under the coast's own bed drawing: the surface as a height map in one colour range, the
+// still water's edge as a line, and the mesh as it was modelled over it (the shared surface tool draws all
+// three). The wash and the contours below then show what the waves have changed.
+function siteRenderBase(g) {
+  const U = surfUI, T = coastTerrain, ctx = g.drawingContext;
+  if (!T || !ctx || !ctx.drawImage || typeof document === 'undefined') return;
+  const grid = (U.fine && U.fine.z.length === NX * NY * SURF_FINE * SURF_FINE) ? U.fine : { z: T.z, nx: NX, ny: NY };
+  const level = T.sea + conditions.waterLevel + (conditions.slr || 0), sig = [T.version, grid.nx, level].join();
+  if (!U.bedCanvas) U.bedCanvas = document.createElement('canvas');
+  if (sig !== U.bedSig) { if (!U.bedCanvas.getContext || !U.bedCanvas.getContext('2d') || !U.bedCanvas.getContext('2d').createImageData) return; surfImage(U.bedCanvas, grid, level); U.bedSig = sig; }
+  // put under what is already drawn (the wash, softened), so neither the map nor the mesh is blurred with it:
+  // the mesh first, then the map beneath it
+  ctx.save(); ctx.globalCompositeOperation = 'destination-over'; ctx.imageSmoothingEnabled = true;
+  const wire = surfWireCanvas('site', U.shownWin, NX * cellW, NY * cellH);
+  if (wire) ctx.drawImage(wire, cellW, cellH, NX * cellW, NY * cellH);
+  ctx.globalAlpha = 0.85;
+  ctx.drawImage(U.bedCanvas, cellW, cellH, NX * cellW, NY * cellH);
+  ctx.restore();
+}
 function coastalRenderBed() {
   // Sample the bed ONCE per cell and let the wash, the height ramp and the contours all read
   // the same array. The earlier version called bedZ() independently in each of the three
@@ -1736,10 +1755,10 @@ function coastalRenderBed() {
     }
   }
 
-  // Subaerial height ramp.
+  // Subaerial height ramp. Not on an imported site: its height map carries the heights.
   const bedMaxZ = 160;
   bedSurface.noStroke();
-  for (let iy = 0; iy < NH; iy += os) {
+  for (let iy = 0; iy < (coastTerrain ? 0 : NH); iy += os) {
     for (let ix = 0; ix < NW; ix += os) {
       const z = bedSample[iy * NW + ix];
       if (z <= 0) continue;
@@ -1752,6 +1771,7 @@ function coastalRenderBed() {
   // The wash and the ramp are painted in 8 px blocks; smooth softens them into one wash.
   // The contours below stay sharp.
   if (smoothWash) softenBedSurface();
+  if (coastTerrain) siteRenderBase(bedSurface);
 
   // Contours, straight off the sampled grid -- no further bed lookups.
   const levels = [20, 40, 60, 80, 100, 120, 140];
@@ -2213,6 +2233,7 @@ function surfApply() {
   U.fine = SURFACE.heightGrid(U.mesh, U.win, NX * SURF_FINE, NY * SURF_FINE);
   if (typeof bedMode !== 'undefined' && bedMode) toggleBedMode();
   if (U.fresh) { obstacles = []; selectedIdx = -1; U.fresh = false; }     // a new site: the scene's earlier objects are cleared
+  U.shownWin = Object.assign({}, U.win);          // the window this site was cut with: the wireframe is drawn for it
   setCoastTerrain({ z: surfCellGrid(U.fine), cell: U.win.length / NX, sea: U.level, name: U.name });
   U.structures = surfStructures();
   surfPlace(false); siteSyncControls();
@@ -2221,7 +2242,7 @@ function surfApply() {
 function siteRemove() {
   const U = surfUI;
   surfPlace(false);
-  U.mesh = null; U.win = null; U.fine = null; U.ov = null;
+  U.mesh = null; U.win = null; U.shownWin = null; U.wires = null; U.bedSig = ''; U.fine = null; U.ov = null;
   if (coastTerrain) setCoastTerrain(null);
   siteSyncControls(); surfNote('');
 }
@@ -2238,7 +2259,7 @@ function siteHud() {
   let wet = 0, deep = 0;
   for (let j = 1; j <= NY; j++) for (let i = 1; i <= NX; i++) { const h = depthAt(i, j); if (h > 0.05) { wet++; if (h > deep) deep = h; } }
   const nSt = obstacles.filter(o => o.fromModel).length;
-  surfNote(`${coastTerrain.name}: ${REACH_CROSSSHORE.toFixed(0)} m from the sea edge to the land edge by ${REACH_ALONGSHORE.toFixed(0)} m along the shore, cells ${coastTerrain.cell.toFixed(2)} m · ${(100 * wet / (NX * NY)).toFixed(0)}% under water, deepest ${deep.toFixed(1)} m${nSt ? ` · ${nSt} structure${nSt > 1 ? 's' : ''} from the model, as rock` : ''}`);
+  surfNote(`${coastTerrain.name}: ${REACH_CROSSSHORE.toFixed(0)} m from the sea edge to the land edge by ${REACH_ALONGSHORE.toFixed(0)} m along the shore, cells ${coastTerrain.cell.toFixed(2)} m · ${(100 * wet / (NX * NY)).toFixed(0)}% under water, deepest ${deep.toFixed(1)} m${nSt ? ` · ${nSt} structure${nSt > 1 ? 's' : ''} from the model, as rock` : ''}${surfWireNote('site') ? ' · ' + surfWireNote('site') : ''}`);
 }
 function siteState() {
   if (!coastTerrain) return null;
@@ -2246,7 +2267,7 @@ function siteState() {
 }
 function siteRestore(t) {
   if (!t || !Array.isArray(t.z) || t.nx !== NX || t.ny !== NY || t.z.length !== NX * NY) return false;
-  const U = surfUI; U.mesh = null; U.win = null; U.fine = null; U.ov = null; U.placing = false; U.level = +t.sea || 0; U.name = t.name || 'site';
+  const U = surfUI; U.mesh = null; U.win = null; U.shownWin = null; U.wires = null; U.bedSig = ''; U.fine = null; U.ov = null; U.placing = false; U.level = +t.sea || 0; U.name = t.name || 'site';
   setCoastTerrain({ z: Float32Array.from(t.z, v => (v == null ? NaN : v / 1000)), cell: +t.cell, sea: U.level, name: U.name });
   siteSyncControls();
   return true;

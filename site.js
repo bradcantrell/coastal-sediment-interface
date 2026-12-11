@@ -315,6 +315,8 @@ function xbReadme(p, hours, morfac) {
     'is at the moment of export (drawn, then moved by the model), the structures as hard ground,',
     'the waves and water level as they were set. A nourishment adds sand only while the model',
     'runs, so the case has what it had placed by then and no more.',
+    'Rock objects are the structures. A zone of sand or soft ground is written as ordinary',
+    'sand: the case has one sand, so a soft zone moves at the sand\'s rate in XBeach.',
     '',
     '## Run',
     '',

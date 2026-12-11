@@ -25,7 +25,8 @@ const sibling = (name) => {
   if (!fs.existsSync(file)) { console.error("FAIL: the page loads " + name + " but there is none next to it"); process.exit(1); }
   return fs.readFileSync(file, "utf8");
 };
-const modelSrc = sibling("model.js"), siteSrc = sibling("site.js");
+const modelSrc = sibling("surface_ui.js") + "\n;" + sibling("model.js");   // the shared surface tool loads before the model
+const siteSrc = sibling("site.js");
 const markup = html + "\n" + modelSrc + "\n" + siteSrc;
 
 // ---------------------------------------------------------------- defaults from the markup
@@ -1953,6 +1954,102 @@ if (process.env.PROBE) {
     check(worst[0] < 0.1 && worst[1] < 0.1 && worst[2] < 0.1,
           "waves diffract into a breakwater's lee as the random-wave diffraction diagrams do (Fresnel per component over a Mitsuyasu spectrum), within 0.1 in Kd",
           rows.join('; '));
+  }
+
+  // An imported site (2026-12-12): a surface takes the place of the archetype beach as the bed the model starts
+  // from, at its real size, and the beach relaxes from it toward the normalised profile.
+  {
+    const keepC = Object.assign({}, app.cond), W0s = app.run("width"), H0s = app.run("height");
+    const NXs = app.run("NX"), NYs = app.run("NY");
+    // a plane beach in the model's own heights: still water stands at 10 m; the ground falls 1 in 40 seaward of
+    // x = 200 m (cells of 2 m), with a corner of the model missing
+    const site = (fn) => { globalThis.__sz = new Float32Array(NXs * NYs); for (let j = 0; j < NYs; j++) for (let i = 0; i < NXs; i++) globalThis.__sz[i + NXs * j] = fn(i, j); };
+    site((i, j) => (i < 6 && j < 6) ? NaN : 10 + ((i + 0.5) * 2 - 200) / 40);
+    Object.assign(app.cond, { Hs: 1.2, Tp: 8, dirDeg: 0, spreadDeg: 0, waterLevel: 0, slr: 0 });
+    app.run("obstacles = []; setCoastTerrain({ z: globalThis.__sz, cell: 2, sea: 10, name: 'plane' })");
+    const g = app.run(`({ cross: REACH_CROSSSHORE, along: REACH_ALONGSHORE, aspect: width / height, sq: cellW / cellH,
+      zSea: bedMeters(21.5 * cellW, 46.5 * cellH), zLand: bedMeters(141.5 * cellW, 46.5 * cellH), zNone: bedMeters(2.5 * cellW, 2.5 * cellH),
+      depth: depthAt(21, 46), drawn: bedPoints.length, brk: breakCount, hShoal: waveH[IX(60, 46)], hOff: waveH[IX(5, 46)], hDry: waveH[IX(120, 46)], hb: breakHb })`);
+    // cell 21 (0-based 20) is 41 m from the sea edge: (41 - 200) / 40 = -3.975 m; cell 141 is at 281 m: +2.025 m
+    check(g.cross === 2 * (NXs + 2) && g.along === 2 * (NYs + 2) && Math.abs(g.aspect - (NXs + 2) / (NYs + 2)) < 0.01 && Math.abs(g.sq - 1) < 0.01
+          && Math.abs(g.zSea + 3.975) < 0.02 && Math.abs(g.zLand - 2.025) < 0.02 && Math.abs(g.zNone - 4) < 0.3 && Math.abs(g.depth - 3.975) < 0.1 && g.drawn === 0,
+      "site: an imported surface is the bed, at its real size, measured from where still water stands on it; what the model lacks is land",
+      `reach ${g.cross} m by ${g.along} m, cells ${g.sq.toFixed(3)} times as wide as tall; bed ${g.zSea.toFixed(2)} m at 41 m from the sea edge, ${g.zLand.toFixed(2)} m at 281 m, ${g.zNone.toFixed(2)} m where there is no ground`);
+    check(g.brk > 20 && g.hDry === 0 && g.hShoal > 0.9 * g.hOff && g.hb > 1.0 && g.hb < 2.2, "site: the waves run on the imported bed: they shoal, break in the shallows and stop at the land",
+      `1.2 m waves: ${g.hOff.toFixed(2)} m at the sea edge, ${g.hShoal.toFixed(2)} m over 2.5 m of water, breaking at ${g.hb.toFixed(2)} m in ${g.brk} cells, ${g.hDry} on the land`);
+
+    // toward the normalised beach: the plane is not an equilibrium profile. Its departure from the Dean curve hung
+    // from its own waterline, over the active shoreface, shrinks as the model runs.
+    const misfit = () => app.run(`(() => { const A = deanA(conditions.d50), j = 46, xs = shorelineXPx(Math.round(j * cellH / DEPO_CELL), true, 0); let s = 0, n = 0;
+      for (let i = 60; i <= 98; i++) { const x = i * cellW, Y = (xs - x) * REACH_CROSSSHORE / width; if (Y <= 2) continue; const z = bedMeters(x, j * cellH), zq = -A * Math.cbrt(Y * Y); s += Math.abs(z - zq); n++; }
+      return n ? s / n : NaN; })()`);
+    const m0 = misfit();
+    for (let k = 0; k < 120; k++) app.run("waveFieldStep(); advanceBed(43200)");      // 60 model days
+    const m1 = misfit();
+    for (let k = 0; k < 240; k++) app.run("waveFieldStep(); advanceBed(43200)");      // 120 more
+    const m2 = misfit(), fin = app.run("(() => { for (let k = 0; k < morphGrid.length; k++) if (!isFinite(morphGrid[k])) return false; return true; })()");
+    const moved = app.run("(() => { let lo = 0, hi = 0; for (let k = 0; k < morphGrid.length; k++) { if (morphGrid[k] < lo) lo = morphGrid[k]; if (morphGrid[k] > hi) hi = morphGrid[k]; } return [-lo * M_PER_BED_UNIT, hi * M_PER_BED_UNIT]; })()");
+    // (it is close within the first 60 days and then stays: the first version of this check asked for it to go on shrinking)
+    check(m1 < 0.5 * m0 && m2 < m1 + 0.005 && moved[0] > 0.05 && moved[1] > 0.05 && fin, "site: the waves act on the imported surface and it moves toward the normalised beach, and stays there",
+      `mean departure of the shoreface from the equilibrium profile: ${m0.toFixed(2)} m as imported, ${m1.toFixed(2)} m after 60 days, ${m2.toFixed(2)} m after 180; ${moved[0].toFixed(2)} m cut, ${moved[1].toFixed(2)} m built at most`);
+
+    // saved with the scene and put back; removed, the drawn bed and the 600 by 400 m reach come back
+    const savedS = JSON.stringify(app.run("captureScene()"));
+    app.run("siteRemove()");
+    const off = app.run("({ site: !!coastTerrain, cross: REACH_CROSSSHORE, along: REACH_ALONGSHORE, aspect: !!model.canvasAspect, z: bedMeters(21.5 * cellW, 46.5 * cellH) })");
+    globalThis.__sc = JSON.parse(savedS); app.run("applySavedScene(globalThis.__sc)");
+    const on = app.run("({ site: !!coastTerrain, cross: REACH_CROSSSHORE, sea: coastTerrain && coastTerrain.sea, z: coastTerrain ? coastTerrain.z[20 + NX * 45] : null, none: coastTerrain ? coastTerrain.z[0] : 0 })");
+    app.run("siteRemove()");
+    check(!off.site && off.cross === 600 && off.along === 400 && !off.aspect && on.site && on.cross === 2 * (NXs + 2) && on.sea === 10 && Math.abs(on.z - (10 - 3.975)) < 0.002 && !(on.none === on.none),
+      "site: the site is saved with the scene and put back without the file; removed, the coast is its 600 by 400 m reach again",
+      `removed: reach ${off.cross} by ${off.along} m; restored: reach ${on.cross} m, still water at ${on.sea} m, ground ${on.z.toFixed(3)} m, missing ground kept`);
+    Object.assign(app.cond, keepC);
+    app.run(`resizeCanvas(${W0s} + SIDEBAR_W, ${H0s}); windowResized(); resetMorphology(); waveFieldStep()`);
+    const backSize = app.run("[width, height]");
+    check(backSize[0] === W0s && backSize[1] === H0s, "site: with the site removed the canvas fills the window again", `canvas ${backSize[0]} x ${backSize[1]} (was ${W0s} x ${H0s})`);
+  }
+
+  // Materials (2026-12-12): an object is made of rock, sand or soft ground, and that sets how fast the ground
+  // inside its outline moves. Three like outlines over the shoreface of a plane site, and a row with none.
+  {
+    const keepC = Object.assign({}, app.cond), W0s = app.run("width"), H0s = app.run("height");
+    const NXs = app.run("NX"), NYs = app.run("NY");
+    globalThis.__sz = new Float32Array(NXs * NYs);
+    for (let j = 0; j < NYs; j++) for (let i = 0; i < NXs; i++) globalThis.__sz[i + NXs * j] = 10 + ((i + 0.5) * 2 - 200) / 40;
+    Object.assign(app.cond, { Hs: 1.2, Tp: 8, dirDeg: 0, spreadDeg: 0, waterLevel: 0, slr: 0 });
+    app.run(`obstacles = []; setCoastTerrain({ z: globalThis.__sz, cell: 2, sea: 10, name: 'plane' });
+      for (const [m, j] of [['rock', 15], ['sand', 35], ['soft', 55]])
+        obstacles.push({ type: 'rect', kind: 'structure', material: m, x: 85 * cellW, y: (j + 0.5) * cellH, w: 70 * cellW, h: 13 * cellH, rotation: 0, clips: [{ start: 0, dur: 1e6 }] });
+      setObMaterial(obstacles[0], 'rock');
+      buildSolidMask(); solidMaskDirty = false; resetMorphology(); waveFieldStep()`);
+    const kinds = app.run(`obstacles.map(o => [obMaterial(o), obIsSolid(o), obHasHeight(o)])`);
+    const zNow = () => app.run(`[15, 35, 55, 75].map(j => { const r = []; for (let i = 62; i <= 96; i++) r.push(bedMeters((i + 0.5) * cellW, (j + 0.5) * cellH)); return r; })`);
+    // Each outline covers the whole active profile of its rows (a zone over part of it is held to the pace of the
+    // sand that feeds it). The rate shows at the start, in the first two hours; later every row but the rock one
+    // is at the same beach.
+    const z0 = zNow(), change = (z1) => z1.map((row, r) => row.reduce((a, z, i) => a + Math.abs(z - z0[r][i]), 0) / row.length);
+    for (let k = 0; k < 2; k++) app.run("waveFieldStep(); advanceBed(3600)");
+    const [rock, sand, soft, bare] = change(zNow());
+    for (let k = 0; k < 20; k++) app.run("waveFieldStep(); advanceBed(43200)");       // 10 model days more
+    const [rockL, sandL, softL, bareL] = change(zNow());
+    const tot = app.run("(() => { let s = 0, a = 0; for (let k = 0; k < morphGrid.length; k++) { s += morphGrid[k] + longGrid[k]; a += Math.abs(morphGrid[k] + longGrid[k]); } return [s * M_PER_BED_UNIT, a * M_PER_BED_UNIT]; })()");
+    check(kinds[0][0] === 'rock' && kinds[0][1] && kinds[0][2] && kinds[1][0] === 'sand' && !kinds[1][1] && !kinds[1][2] && kinds[2][0] === 'soft' && !kinds[2][1] && !kinds[2][2],
+      "materials: rock is a structure with a crest; sand and soft ground are zones the water passes over, with no crest", JSON.stringify(kinds));
+    check(rock < 0.0005 && rockL < 0.0005 && bare > 0.005 && bareL > 0.2, "materials: rock holds the ground under it while the beach beside it moves",
+      `mean change over the shoreface: ${rock.toFixed(4)} m under rock and ${bare.toFixed(4)} m with no object in 2 hours, ${rockL.toFixed(4)} m and ${bareL.toFixed(3)} m in 10 days`);
+    check(Math.abs(sand / bare - 1) < 0.1 && Math.abs(sandL / bareL - 1) < 0.05, "materials: a sand zone moves at the beach's own rate",
+      `${sand.toFixed(4)} m in the zone, ${bare.toFixed(4)} m with no object in 2 hours; ${sandL.toFixed(3)} m and ${bareL.toFixed(3)} m in 10 days`);
+    check(soft / bare > 2.5 && soft / bare < 3.3 && Math.abs(softL / bareL - 1) < 0.05, "materials: soft ground moves three times as fast as sand, toward the same beach",
+      `${soft.toFixed(4)} m in the zone, ${bare.toFixed(4)} m with no object in 2 hours: ${(soft / bare).toFixed(2)} times; ${softL.toFixed(3)} m and ${bareL.toFixed(3)} m in 10 days`);
+    check(Math.abs(tot[0]) < 0.02 * tot[1], "materials: what leaves one cell lands in another whatever the materials", `net ${tot[0].toFixed(3)} m over the grid against ${tot[1].toFixed(1)} m moved`);
+    // the material is part of the object, so it is saved with the scene
+    const sc = JSON.stringify(app.run("captureScene()"));
+    app.run("obstacles = []"); globalThis.__sc = JSON.parse(sc); app.run("applySavedScene(globalThis.__sc)");
+    const back = app.run("obstacles.map(o => obMaterial(o))");
+    check(back.join() === 'rock,sand,soft', "materials: an object's material is saved with the scene", back.join());
+    app.run("obstacles = []; siteRemove()");
+    Object.assign(app.cond, keepC);
+    app.run(`buildSolidMask(); resizeCanvas(${W0s} + SIDEBAR_W, ${H0s}); windowResized(); resetMorphology(); waveFieldStep()`);
   }
 
   // The toggles: both on when the page opens. waves draws the crests each frame and nothing

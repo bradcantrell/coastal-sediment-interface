@@ -44,7 +44,7 @@ See `PLAN.md` for the full design and the phase gates.
 | Cross-shore | Conservative diffusion of the bed's distance from that profile, fading out around a depth of closure of 2 m + 0.8·Hs, deeper under long-period swell |
 | Dune | Waves cut up to 0.15·Hs above the water; behind that the bed slumps at 0.3 (wet) or 1.0 (dry) |
 | Dune recovery | Wind moves sand from the dry beach to a cut dune at a set rate (default 10 m³/m/yr), in calm only |
-| Alongshore spreading | The same diffusion run along the shore over the wet bed, stopped by structures |
+| Alongshore spreading | The same diffusion run along the shore over the wet bed, weighted by the same mobility as across the shore (none below the depth of closure), stopped by structures |
 | Longshore | CERC, Q = K/(16(s−1))·√(g/γ)·Hb^2.5·sin(2αb), with αb measured against the local shoreline (one-line feedback) |
 | Bed change | dz/dt = −G·(1/(1−p))·(dQ/dy)/W_active, over the active profile from the depth of closure to the berm top; G = 0.0064 is the **longshore** slider, which slows CERC to the pace of the cross-shore model and the XBeach runs |
 | Time step | The bed takes steps of at most 1 model hour, so a storm cuts the same at any rate setting or frame rate |
@@ -243,6 +243,49 @@ stopping when the beach is used up. A storm response takes model days to weeks. 
 storm passes the bar decays and calm waves rebuild the beach to the berm top within months.
 Above that, wind carries sand from the dry beach back to the cut dune at the **dune**
 rate, over years.
+
+## Materials
+
+Every object is made of something, and the **made of** box in the sidebar sets it for the
+selected object. The material sets how fast the ground inside the object's outline changes.
+
+| Material | Rate | What it is |
+|---|---|---|
+| rock or concrete | 0 | The structure the coast has always had. The ground under it does not move, nothing slumps off it, and while its crest is above the water it stops the waves and the drift |
+| sand | 1 | A zone of ground that moves at the model's own rate |
+| soft fill or mud | 3 | A zone of ground that moves three times as fast |
+
+Sand and soft ground are zones, not bodies. The waves and the drift pass over them and they
+have no crest. The rate multiplies the mobility of each cell in the profile step, across and
+along the shore, and the exchange across a face takes the slower of its two cells, so sand is
+conserved whatever the materials are. The drift's own deposit goes to the ground that can
+move, in proportion to its rate, and none to rock. Where outlines overlap rock wins, then
+soft. A soft zone has no resting shape of its own. It reaches the same equilibrium as the
+sand around it, sooner. In an XBeach export rock is hard ground as before, and a soft zone is
+written as ordinary sand.
+
+## An imported site
+
+**import surface** in the sidebar reads a surface modelled in Rhino or Blender (an OBJ file in
+metres, read in the browser) and makes it the bed the beach starts from, in place of the
+drawn bed. A window on the model picks the site. The sea is at the window's bright edge and
+the land at the far one, and **site length** sets its real size. The grid keeps its 160 by
+90 cells, so the site's size sets the cell size and the reach (600 by 400 m without a site).
+**still water at** is the height in the model where the sea stands. The bed is measured from
+it, so it becomes the datum the water level, the surge and the crests are measured from.
+
+The imported surface is the start, not the resting shape. The waves act on it and it relaxes
+toward the equilibrium profile hung from its own waterline, row by row, at the rates above.
+Below the depth of closure nothing moves. Ground the model does not cover is dry land 4 m
+above still water. Objects in the model that are not ground (the ground is the group named
+terrain, ground, site or the like, or else the largest one) come in as rock objects with their outline and their crest, and can be
+moved, lowered, given another material or deleted. The site is saved with the scene as its
+height grid. The importer and the placing tool are the river's (`surface.js`,
+`surface_ui.js`), vendored with the shared interface.
+
+Limits. The equilibrium is still the model's one profile per row, so a pocket beach or a
+shore that faces two ways is pulled toward a straight beach. The sea must be on one edge of
+the window. The bed editor is hidden on a site.
 
 ## Units and orientation
 

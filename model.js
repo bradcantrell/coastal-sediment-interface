@@ -146,9 +146,9 @@ const RHO  = 1025;              // kg/m3, seawater
 
 const VEL_GAIN = 120;           // visual gain: orbital m/s -> pixels/frame a viewer can read
 
-const REACH_ALONGSHORE = 400;   // m, x
+let REACH_ALONGSHORE = 400;     // m, y (on an imported site: the site window's width)
 
-const REACH_CROSSSHORE = 600;   // m, x (offshore at x=0, dune landward)
+let REACH_CROSSSHORE = 600;     // m, x (offshore at x=0, dune landward; on an imported site: the window's length)
 
 const M_PER_BED_UNIT   = 0.05;  // metres of elevation per bed unit
 
@@ -629,7 +629,7 @@ function meanSeaLevel() { return conditions.slr || 0; }
 // away and cut three times too much in calm water (2026-11-17 stress test). Read from the
 // drawn bed itself, so the every-8-frames bed refresh does not count as an edit.
 let shoreSig = '';
-function drawnBedSig() { return JSON.stringify(bedPoints) + JSON.stringify(bedXSections) + bedSeedD50; }
+function drawnBedSig() { return JSON.stringify(bedPoints) + JSON.stringify(bedXSections) + bedSeedD50 + (coastTerrain ? 'site' + coastTerrain.version : ''); }
 function shoreRefAt(gy) {
   if (gy === 0) { const sig = drawnBedSig(); if (sig !== shoreSig) { shoreSig = sig; shoreRef = null; shoreLive = null; } }
   const msl = meanSeaLevel();
@@ -919,12 +919,14 @@ function morphologyStep(dtModel) {
   if (!_morphScratch.Z || _morphScratch.Z.length !== GW * GH) {
     _morphScratch.Z = new Float64Array(GW * GH);      // the bed after the cross-shore step, m
     _morphScratch.M = new Uint8Array(GW * GH);        // 1 where it can move along the shore
+    _morphScratch.MB = new Float32Array(GW * GH);     // and how freely: the cell's mobility (depth and material)
     const n = Math.max(GW, GH);
     Object.assign(_morphScratch, { cu: new Float64Array(n), cn: new Float64Array(n), cd: new Float64Array(n),
       cl: new Float64Array(n), cp: new Float64Array(n), cr: new Float64Array(n) });
   }
-  const { u, un, diag, low, up, rhs, act, mob, zr, Z, M } = _morphScratch;
-  M.fill(0);
+  const { u, un, diag, low, up, rhs, act, mob, zr, Z, M, MB } = _morphScratch;
+  M.fill(0); MB.fill(0);
+  const R = coastMaterials();                        // how fast each cell's ground moves (MATERIALS)
 
   for (let gy = 0; gy < GH; gy++) {
     const xShore = shoreRefAt(gy);
@@ -963,7 +965,8 @@ function morphologyStep(dtModel) {
       // mobility spreads sand 30 m in ten days, so the last mobile cells filled as high as
       // the rest and the next cell out stayed empty. XBeach's deposit tapers off over 60 m.
       const fade = Math.max(0, Math.min(1, (CLOSURE_FADE_END * hClose - depth) / ((CLOSURE_FADE_END - 0.5) * hClose)));
-      mob[gx] = fade * fade * fade;
+      // and the material there: rock holds its ground, soft ground moves faster
+      mob[gx] = fade * fade * fade * R[gy * GW + gx];
       any = true;
     }
     if (!any) continue;
@@ -971,7 +974,8 @@ function morphologyStep(dtModel) {
       const x = (gx + 0.5) * DEPO_CELL;
       // A structure stops the exchange along the shore as it does in the field.
       const solidHere = solid[IX(Math.min(NX + 1, Math.round(x / cellW)), Math.min(NY + 1, Math.round(y / cellH)))];
-      M[gy * GW + gx] = (act[gx] && !solidHere && zr[gx] < reach) ? 1 : 0;
+      M[gy * GW + gx] = (act[gx] && !solidHere && zr[gx] < reach && R[gy * GW + gx] > 0) ? 1 : 0;
+      MB[gy * GW + gx] = act[gx] ? mob[gx] : 0;
     }
 
     // Implicit tridiagonal: (I - r*L) u_new = u. The exchange across each face is weighted by
@@ -1025,6 +1029,7 @@ function morphologyStep(dtModel) {
         const up = zr[gx + 1] >= zr[gx];
         const hi = up ? gx + 1 : gx, lo = up ? gx : gx + 1;
         if (zr[hi] <= conditions.waterLevel) continue;
+        if (!(R[gy * GW + hi] > 0 && R[gy * GW + lo] > 0)) continue;     // rock does not slump, and holds what leans on it
         const lim = zr[lo] < reach ? SLUMP_WET * dx
                   : morphGrid[gy * GW + lo] < 0 ? SLUMP_DRY * dx : Infinity;
         const d = zr[hi] - zr[lo];
@@ -1094,8 +1099,12 @@ function morphologyStep(dtModel) {
     let any = false;
     for (let gy = 0; gy < GH; gy++) {
       const q = gy * GW + gx;
-      const fU = (gy > 0      && M[q] && M[q - GW]) ? ry : 0;
-      const fD = (gy < GH - 1 && M[q] && M[q + GW]) ? ry : 0;
+      // Weighted by the less mobile of the two cells, the same from both sides, as across the shore:
+      // nothing moves below the depth of closure (on an imported site the deep bed is not the same
+      // along the shore, and unweighted it was levelled at the surf zone's rate), rock holds, soft
+      // ground moves faster.
+      const fU = (gy > 0      && M[q] && M[q - GW]) ? ry * Math.min(MB[q], MB[q - GW]) : 0;
+      const fD = (gy < GH - 1 && M[q] && M[q + GW]) ? ry * Math.min(MB[q], MB[q + GW]) : 0;
       if (fU || fD) any = true;
       // The drift's own layer is left out: its shape along the shore (a groyne's fillet) is
       // set by the transport and the shoreline feedback, and smoothing it here undid the
@@ -1191,6 +1200,86 @@ function cercQ(Hb, alpha) {
          Math.sin(2 * alpha);
 }
 
+
+// MATERIALS (Brad, 2026-12-11). An object is made of something, and that sets how fast the ground
+// inside its outline changes. Rock or concrete does not move and holds the sand under it: it is
+// the structure the coast has always had, with a crest that stops the waves and the drift while
+// it stands above the water. Sand moves at the model's own rate. Soft fill or mud moves three
+// times as fast. Sand and soft are zones of ground, not bodies: the waves and the drift pass over
+// them and they have no crest. Where outlines overlap, rock wins, then soft.
+const MATERIALS = {
+  rock: { rate: 0, label: 'rock or concrete', note: 'Does not move, and holds the ground under it. Stops the waves and the drift while its crest is above the water.' },
+  sand: { rate: 1, label: 'sand', note: 'Ground that moves at the beach\'s own rate. The waves pass over it.' },
+  soft: { rate: 3, label: 'soft fill or mud', note: 'Ground that moves three times as fast as sand. The waves pass over it.' },
+};
+function obMaterial(ob) {
+  if (!ob || (ob.kind || 'structure') === 'nourish') return null;
+  return MATERIALS[ob.material] ? ob.material : 'rock';
+}
+function setObMaterial(ob, m) {
+  if (!ob || !obMaterial(ob) || !MATERIALS[m]) return;
+  ob.material = m;
+  if (m === 'rock') { if (ob.top == null) ob.top = STRUCT_TOP_M; } else delete ob.top;
+  solidMaskDirty = true;                            // rock is solid, a zone is not
+  matLast = null;
+}
+// The material box follows the selected object.
+let matLast = null;
+function matHud() {
+  if (typeof document === 'undefined') return;
+  const sel = document.getElementById('ob-material'); if (!sel) return;
+  const ob = obstacles[selectedIdx], m = obMaterial(ob), key = ob ? selectedIdx + ':' + m : 'none';
+  if (key === matLast) return;
+  matLast = key;
+  sel.disabled = !m;
+  if (m) sel.value = m;
+  const note = document.getElementById('ob-material-note');
+  if (note) note.textContent = m ? MATERIALS[m].note : ob ? 'A nourishment places sand. It has no material of its own.' : 'Select an object to say what it is made of.';
+}
+// Zones are drawn filled, so ground that moves reads apart from a structure's bare outline:
+// sand in a pale yellow, soft ground in brown.
+function drawMaterialZones() {
+  const k = 1 / (typeof viewZ === 'number' && viewZ > 0 ? viewZ : 1);
+  for (const ob of obstacles) {
+    const m = obMaterial(ob);
+    if (!m || m === 'rock' || !isObstacleActive(ob)) continue;
+    push(); translate(ob.x, ob.y); rotate((ob.rotation || 0) * PI / 180);
+    if (m === 'sand') { fill(240, 220, 150, 55); stroke(240, 220, 150, 150); } else { fill(150, 105, 70, 80); stroke(190, 140, 100, 170); }
+    strokeWeight(k);
+    if (ob.type === 'poly') { beginShape(); for (const p of ob.points) vertex(p.x, p.y); endShape(CLOSE); }
+    else if (ob.type === 'circle') ellipse(0, 0, obW(ob));
+    else { rectMode(CENTER); rect(0, 0, obW(ob), obH(ob)); }
+    pop();
+  }
+}
+// The rate per bed cell: 1 where nothing is drawn. Rebuilt when an object or its material changes.
+let matGrid = null, matSig = null;
+function coastMaterials() {
+  if (!GW || !GH) return null;
+  if (!matGrid || matGrid.length !== GW * GH) { matGrid = new Float32Array(GW * GH); matSig = null; }
+  const act = obstacles.filter(o => isObstacleActive(o) && obMaterial(o));
+  const sig = JSON.stringify([GW, GH, cellW, cellH, act.map(o => [o.type, o.x, o.y, o.w, o.h, o.size, o.rotation, obMaterial(o), o.points])]);
+  if (sig === matSig) return matGrid;
+  matSig = sig;
+  matGrid.fill(1);
+  if (!act.length) return matGrid;
+  const flow = new Float32Array(SIZE).fill(1), rank = new Uint8Array(SIZE);
+  const order = { sand: 1, soft: 2, rock: 3 };
+  for (const ob of act) {
+    const m = obMaterial(ob), k = order[m];
+    obstacleCells(ob, (c) => { if (k > rank[c]) { rank[c] = k; flow[c] = MATERIALS[m].rate; } });
+  }
+  for (let gy = 0; gy < GH; gy++) {
+    const j = Math.min(NY + 1, Math.round((gy + 0.5) * DEPO_CELL / cellH));
+    for (let gx = 0; gx < GW; gx++) matGrid[gy * GW + gx] = flow[IX(Math.min(NX + 1, Math.round((gx + 0.5) * DEPO_CELL / cellW)), j)];
+  }
+  return matGrid;
+}
+function matRateAt(x, y) {
+  const g = matGrid || coastMaterials(); if (!g) return 1;      // the grid is brought up to date by every bed step
+  const gx = Math.min(GW - 1, Math.max(0, Math.floor(x / DEPO_CELL))), gy = Math.min(GH - 1, Math.max(0, Math.floor(y / DEPO_CELL)));
+  return g[gy * GW + gx];
+}
 
 // Structure heights (Brad, 2026-11-18: groynes work as the river's objects do). Every
 // structure has a crest, metres above datum (ob.top, the slider beside a selected object;
@@ -1377,6 +1466,7 @@ function applyLongshore(dtModel) {
   // it. (It used to go only between the breaker line and the waterline, which hardly moved
   // the shoreline: downdrift of a groyne the bed was dug down metres while the shore stood.)
   const hClose = closureDepthM(), top = conditions.waterLevel + BERM_TOP_M;
+  const R = coastMaterials();
   const band0 = new Int32Array(GH).fill(-1), band1 = new Int32Array(GH).fill(-1);
   for (let gy = 0; gy < GH; gy++) {
     const y = (gy + 0.5) * DEPO_CELL;
@@ -1399,7 +1489,12 @@ function applyLongshore(dtModel) {
       const gx0 = band0[gy], gx1 = band1[gy];
       if (gx0 < 0 || gx1 < gx0) continue;
       const j = Math.max(1, Math.min(NY, Math.round((gy + 0.5) * DEPO_CELL / cellH)));
-      const Wact = Math.max((gx1 - gx0 + 1) * dxm, 10);                 // metres
+      // Rock in the band takes none of it: the row's sand goes to the ground that can move,
+      // in proportion to how fast it moves, so the volume the drift brings is the volume placed.
+      let wSum = 0;
+      for (let gx = gx0; gx <= gx1; gx++) wSum += R[gy * GW + gx];
+      if (!(wSum > 0)) continue;
+      const Wact = Math.max(wSum * dxm, 10);                            // metres
       // The difference across the row's two faces, one flow row apart. (It used to be taken
       // over two flow rows and divided by two bed rows, which overstated it by about 2.2.)
       const dQdy = (qFace[j] - qFace[j - 1]) / dyFlow;                  // m2/s
@@ -1408,7 +1503,8 @@ function applyLongshore(dtModel) {
       const dzUnits = dzdt * dt / M_PER_BED_UNIT;
       for (let gx = gx0; gx <= gx1; gx++) {
         const idx = gy * GW + gx;
-        longGrid[idx] += dzUnits;
+        if (!(R[idx] > 0)) continue;
+        longGrid[idx] += dzUnits * R[idx];
         if (longGrid[idx] >  300) longGrid[idx] =  300;
         if (longGrid[idx] < -300) longGrid[idx] = -300;
       }
@@ -1517,7 +1613,7 @@ function grainStart() {
     x = random(cellW, width - cellW); y = random(cellH, height - cellH);
     const i = Math.max(1, Math.min(NX, Math.round(x / cellW))), j = Math.max(1, Math.min(NY, Math.round(y / cellH)));
     const idx = IX(i, j), h = depthAt(i, j);
-    if (h <= 0.05 || h > hClose || solid[idx]) continue;
+    if (h <= 0.05 || h > hClose || solid[idx] || matRateAt(x, y) <= 0) continue;   // no grain lifts off rock
     const stir = Math.min(1, waveH[idx] / Math.max(breakerGamma * h, 1e-3));
     if (random() < stir) return { x, y };
   }
@@ -1985,6 +2081,134 @@ function coastUpdateToggles() {
   if (d) d.className = showDiagram ? 'tg-on' : 'tg-off';
 }
 
+// ─────────────────────────────────────────────
+// AN IMPORTED SITE  (2026-12-12)
+// ─────────────────────────────────────────────
+// A surface modelled in Rhino or Blender, placed with the shared tool (surface_ui.js) so that the sea is at
+// the window's left edge, takes the place of the archetype beach as the bed the model starts from. Nothing
+// else changes: the waves shoal, break and bend over it, the drift runs along it, and the beach relaxes
+// from it toward the equilibrium profile hung from its own waterline, row by row, as it does from the
+// default bed (Brad 2026-12-11: the imported surface is acted on and moves to a normalised beach).
+// coastTerrain: { z (metres on the model's own heights at the NX x NY flow cells, row 0 the window's north
+// edge, NaN where the model has no ground), cell (m), sea (the model's height of the datum, still water) }.
+// The reach is the window at its real size (REACH_CROSSSHORE, REACH_ALONGSHORE; one cell of ring round the
+// terrain), and the canvas takes the grid's proportions so a cell is square. Ground the model does not
+// cover stands SITE_LAND_M above the datum: land. The drawn bed is put aside while a site is loaded.
+const SITE_LAND_M = 4;
+let coastTerrain = null, siteVersion = 0;
+function siteBedZ(x, y) {
+  const T = coastTerrain;
+  const fx = Math.min(NX - 1, Math.max(0, x / cellW - 1.5)), fy = Math.min(NY - 1, Math.max(0, y / cellH - 1.5));
+  const i = Math.min(NX - 2, Math.floor(fx)), j = Math.min(NY - 2, Math.floor(fy)), tx = fx - i, ty = fy - j;
+  const at = (a, b) => { const v = T.z[a + NX * b]; return v === v ? v - T.sea : SITE_LAND_M; };
+  return ((at(i, j) * (1 - tx) + at(i + 1, j) * tx) * (1 - ty) + (at(i, j + 1) * (1 - tx) + at(i + 1, j + 1) * tx) * ty) / M_PER_BED_UNIT;
+}
+function setCoastTerrain(t) {
+  const had = !!coastTerrain;
+  if (t) {
+    if (!t.z || t.z.length !== NX * NY) throw new Error('site: z must have NX * NY heights');
+    if (!had) coastKeptBed = { pts: bedPoints, xs: bedXSections };
+    coastTerrain = { z: t.z, cell: +t.cell, sea: +t.sea || 0, name: t.name || 'site', version: ++siteVersion };
+    bedPoints = []; bedXSections = [];
+    REACH_CROSSSHORE = coastTerrain.cell * (NX + 2); REACH_ALONGSHORE = coastTerrain.cell * (NY + 2);
+    if (!model.canvasAspect) { model.canvasAspect = (NX + 2) / (NY + 2); if (typeof windowResized === 'function') windowResized(); }
+  } else {
+    coastTerrain = null; REACH_CROSSSHORE = 600; REACH_ALONGSHORE = 400;
+    if (had && coastKeptBed) { bedPoints = coastKeptBed.pts; bedXSections = coastKeptBed.xs; }
+    coastKeptBed = null;
+    if (model.canvasAspect) { delete model.canvasAspect; if (typeof windowResized === 'function') windowResized(); }
+  }
+  // the bed is another bed: the layers of change start again, with the waterlines they hang from
+  if (typeof depoGrid !== 'undefined' && depoGrid) depoGrid.fill(0);
+  if (typeof deposited !== 'undefined') deposited = [];
+  if (pickGrid) pickGrid.fill(0);
+  _bedCache.clear(); shoreSig = ''; modelYears = 0;
+  rebuildUserBedGrid(); resetMorphology();
+  solidMaskDirty = true; buildSolidMask(); waveFieldStep();
+  if (typeof initParticles === 'function') initParticles(false);
+  updateBedBuffer();
+}
+let coastKeptBed = null;
+
+// the page: the shared tool's settings for the coast
+Object.assign(surfUI, { sea: 0 });
+function siteSyncControls() {
+  const U = surfUI, has = !!(U.mesh || coastTerrain), set = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = v; };
+  const show = (id, on) => { const el = document.getElementById(id); if (el && el.style) el.style.display = on ? '' : 'none'; };
+  show('surf-panel', has); show('surf-remove', has); show('surf-place', !!U.mesh); show('surf-apply', !!U.mesh);
+  const len = U.win ? U.win.length : (coastTerrain ? coastTerrain.cell * NX : 0);
+  set('surf-length', len ? len.toFixed(1) : ''); set('surf-level', String(Math.round(U.level * 1000) / 1000));
+  const ln = document.getElementById('surf-length'); if (ln) ln.disabled = !U.mesh;
+  const bb = document.getElementById('toggle-bed'); if (bb && bb.style) bb.style.display = coastTerrain ? 'none' : '';
+}
+// The site from the ground inside the window. The level in the box is the model's height of still water.
+// The model's structures (every group that is not ground: a breakwater, a seawall, a quay) come in as
+// rock objects with their outline and their crest, measured from still water. They are objects like any
+// drawn here: they can be moved, turned, lowered, given another material or deleted.
+function surfStructures() {
+  const U = surfUI;
+  if (!U.mesh || !U.win || typeof SURFACE === 'undefined' || !SURFACE.structures) return 0;
+  obstacles = obstacles.filter(o => !o.fromModel);
+  const w = U.win, co = Math.cos(w.rotation || 0), si = Math.sin(w.rotation || 0), cell = w.length / NX;
+  const toCanvas = (x, y) => { const dx = x - w.cx, dy = y - w.cy, u = dx * co + dy * si + w.length / 2, v = w.width / 2 - (-dx * si + dy * co);      // u from the sea edge, v from the top
+    return [(1 + u / cell) * cellW, (1 + v / cell) * cellH]; };
+  let n = 0;
+  for (const st of SURFACE.structures(U.mesh)) {
+    const pts = st.outline.map(p => toCanvas(p[0], p[1]));
+    let cx = 0, cy = 0; for (const p of pts) { cx += p[0]; cy += p[1]; } cx /= pts.length; cy /= pts.length;
+    if (cx < cellW || cx > width - cellW || cy < cellH || cy > height - cellH) continue;          // it stands outside the window
+    obstacles.push({ type: 'poly', kind: 'structure', material: 'rock', x: cx, y: cy, rotation: 0, points: pts.map(p => ({ x: p[0] - cx, y: p[1] - cy })),
+                     clips: [{ start: 0, dur: 1e6 }], top: Math.max(-3, Math.min(5, Math.round((st.top - U.level) * 10) / 10)), name: st.name, fromModel: true });
+    n++;
+  }
+  selectedIdx = -1; solidMaskDirty = true; buildSolidMask(); waveFieldStep();
+  return n;
+}
+function surfApply() {
+  const U = surfUI;
+  if (!U.mesh || !U.win) return false;
+  U.fine = SURFACE.heightGrid(U.mesh, U.win, NX * SURF_FINE, NY * SURF_FINE);
+  if (typeof bedMode !== 'undefined' && bedMode) toggleBedMode();
+  if (U.fresh) { obstacles = []; selectedIdx = -1; U.fresh = false; }     // a new site: the scene's earlier objects are cleared
+  setCoastTerrain({ z: surfCellGrid(U.fine), cell: U.win.length / NX, sea: U.level, name: U.name });
+  U.structures = surfStructures();
+  surfPlace(false); siteSyncControls();
+  return true;
+}
+function siteRemove() {
+  const U = surfUI;
+  surfPlace(false);
+  U.mesh = null; U.win = null; U.fine = null; U.ov = null;
+  if (coastTerrain) setCoastTerrain(null);
+  siteSyncControls(); surfNote('');
+}
+function siteSeaChanged() {
+  if (!coastTerrain) return;
+  // the model's structures keep their height in the model: their crests are measured from the new still water
+  const d = surfUI.level - coastTerrain.sea;
+  if (d) for (const ob of obstacles) if (ob.fromModel && ob.top != null) ob.top = Math.max(-3, Math.min(5, Math.round((ob.top - d) * 10) / 10));
+  setCoastTerrain({ z: coastTerrain.z, cell: coastTerrain.cell, sea: surfUI.level, name: coastTerrain.name });
+}
+function siteHud() {
+  if (coastTerrain && typeof bedMode !== 'undefined' && bedMode) toggleBedMode();      // the drawn bed is put aside on a site
+  if (!coastTerrain || surfUI.placing || (surfUI.frame++ % 30)) return;
+  let wet = 0, deep = 0;
+  for (let j = 1; j <= NY; j++) for (let i = 1; i <= NX; i++) { const h = depthAt(i, j); if (h > 0.05) { wet++; if (h > deep) deep = h; } }
+  const nSt = obstacles.filter(o => o.fromModel).length;
+  surfNote(`${coastTerrain.name}: ${REACH_CROSSSHORE.toFixed(0)} m from the sea edge to the land edge by ${REACH_ALONGSHORE.toFixed(0)} m along the shore, cells ${coastTerrain.cell.toFixed(2)} m · ${(100 * wet / (NX * NY)).toFixed(0)}% under water, deepest ${deep.toFixed(1)} m${nSt ? ` · ${nSt} structure${nSt > 1 ? 's' : ''} from the model, as rock` : ''}`);
+}
+function siteState() {
+  if (!coastTerrain) return null;
+  return { name: coastTerrain.name, cell: coastTerrain.cell, sea: coastTerrain.sea, nx: NX, ny: NY, z: Array.from(coastTerrain.z, v => (v === v ? Math.round(v * 1000) : null)) };
+}
+function siteRestore(t) {
+  if (!t || !Array.isArray(t.z) || t.nx !== NX || t.ny !== NY || t.z.length !== NX * NY) return false;
+  const U = surfUI; U.mesh = null; U.win = null; U.fine = null; U.ov = null; U.placing = false; U.level = +t.sea || 0; U.name = t.name || 'site';
+  setCoastTerrain({ z: Float32Array.from(t.z, v => (v == null ? NaN : v / 1000)), cell: +t.cell, sea: U.level, name: U.name });
+  siteSyncControls();
+  return true;
+}
+
 registerModel({
   id: 'coast',
 
@@ -1995,6 +2219,10 @@ registerModel({
       `<p>Then watch. On a beach an object changes how the waves carry sand along the shore. A groyne, a low wall built out into the water, holds back the sand coming from the side the waves arrive from. The beach builds up on that side and wears away on the other. The farther it reaches out across the breaking waves, the more it holds, until the sand piled against it reaches the tip of the groyne and starts to pass around it again.</p>
        <p>A groyne has a height slider too, beside it when it is selected. It sets the crest, measured from datum, the model's mean sea level. While the water stands below the crest the groyne casts a shadow in the waves and holds back the sand moving along the shore. A low crest or a storm surge puts it under the water, and then the waves pass over it and some of the sand gets across.</p>
        <p>The waves here do not bend around the object or calm down behind it, so there is no sheltered patch in its lee.</p>` },
+    { id: 'coast-material', after: 'draw', target: '#ob-material', title: 'What an object is made of', text:
+      `<p>Every object is made of something, and <b>made of</b> sets it for the object you have selected. <b>rock or concrete</b> is the groyne or the breakwater you have already met. It does not move, it holds the ground under it, and while its crest stands above the water it stops the waves, and it stops sand from moving past it along the shore.</p>
+       <p><b>sand</b> and <b>soft fill or mud</b> are patches of ground rather than walls. The waves pass over them and they have no crest. Sand moves at the same pace as the beach around it. Soft ground moves about three times as fast, so a soft patch is the first part of the shore to be reshaped. Both are drawn filled, sand in pale yellow and soft ground in brown.</p>
+       <p>The model changes how fast the ground inside the outline moves and nothing else. Soft ground does not get a resting shape of its own, so in the end it settles to the same beach as the sand around it.</p>` },
     { id: 'coast-view', after: 'toggles', target: ['#toggle-waves', '#toggle-smooth'], title: 'Waves and the wash', text:
       `<p><b>waves</b> draws the wave crests the model works out. They close up as the water gets shallow, bend as they come in at an angle, and turn white where the model has them breaking. Where a groyne or a breakwater stands there is a gap in the crests.</p>
        <p><b>smooth</b> softens the colored wash that shows where the beach has changed. Warm colors show sand building up and blue shows it wearing away. Turn it off to see the cells the model works on.</p>` },
@@ -2015,11 +2243,15 @@ registerModel({
        <p><b>clear</b> wipes the change and starts the beach again. <b>conv</b> is a check on the model itself. It runs the same stretch of time in smaller steps and reports how much the answer moves. A small number means the size of the step is not what is driving the answer.</p>` },
     { id: 'coast-physics', after: 'coast-morph', target: guideSection('reset-physics', 'erosion-prob'), title: 'Grains', text:
       `<p>These four set how the moving grains you see behave. <b>settle thresh</b> is the speed below which a grain can settle, and <b>settle prob</b> is how likely it is to settle each moment once it is that slow. <b>erode thresh</b> and <b>erode prob</b> are the same for lifting a deposit back up. <b>reset</b> puts them back.</p>` },
+    { id: 'coast-site', after: 'coast-physics', target: '#surf-import', title: 'A shore of your own', text:
+      `<p><b>import surface</b> brings in a shore of your own, a surface modeled in Rhino or Blender and saved as an OBJ file in meters. The file is read in your browser and is not uploaded. The whole model appears from above with a window on it. Drag the window onto the stretch of shore you want and turn it with the round handle so the sea is at the edge drawn bright and the land is at the far one. Set the <b>site length</b> in meters, and set <b>still water at</b> to the height in the model where the sea stands on a calm day.</p>
+       <p><b>run on it</b> starts the waves on that ground. The surface you bring in is where the beach starts. The waves then work on it and it moves toward the shape a beach of that sand settles into, quickly where the waves break and not at all in deep water. A breakwater or a seawall that you modeled as its own object, separate from the ground, comes in as a rock object with its own outline and crest. You can move it, lower it or give it another material.</p>
+       <p>While a site is loaded the bed editor is hidden, and ground the model does not cover is treated as high dry land. The site is saved with the scene in your browser, and <b>export case</b> writes it at its real size.</p>` },
   ],
 
   // The bed is drawn on both sides of still water.
   bed: { zMin: BED_Z_MIN, zMax: BED_Z_MAX, datumLabel: 'still water', scale: M_PER_BED_UNIT, unit: 'm' },
-  defaultBedZ: defaultCoastalBedZ,
+  defaultBedZ(x, y) { return coastTerrain ? siteBedZ(x, y) : defaultCoastalBedZ(x, y); },      // an imported site is the bed the beach starts from
   // z is the drawn bed plus deposit; the model adds what the waves have moved.
   bedTotal(z, x, y) { return z + morphZ(x, y) + longZ(x, y) + pickZ(x, y); },
   // The window changed size: the model's own bed layers stretch with the scene, as the
@@ -2086,6 +2318,17 @@ registerModel({
 <div class="ctrl-row"><label>settle prob <span class="val" id="settle-prob-val">0.012</span></label><input type="range" id="settle-prob" min="0.002" max="0.08" value="0.012" step="0.001"></div>
 <div class="ctrl-row"><label>erode thresh <span class="val" id="erosion-thresh-val">1.00</span></label><input type="range" id="erosion-thresh" min="0.2" max="3.0" value="1.0" step="0.01"></div>
 <div class="ctrl-row"><label>erode prob <span class="val" id="erosion-prob-val">0.02</span></label><input type="range" id="erosion-prob" min="0.005" max="0.1" value="0.02" step="0.005"></div>
+<div class="sect-label">object material</div>
+<div class="ctrl-row"><label>made of</label><select id="ob-material" disabled title="What the selected object is made of" style="flex:1;min-width:0;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:2px;color:rgba(255,255,255,0.8);font:inherit;padding:2px 3px"><option value="rock">rock or concrete</option><option value="sand">sand</option><option value="soft">soft fill or mud</option></select></div>
+<div id="ob-material-note" style="font-size:9px;color:rgba(255,255,255,0.45);line-height:1.5;margin:2px 0 4px">Select an object to say what it is made of.</div>
+<div class="sect-label">site <button class="reset-btn" id="surf-remove" style="display:none">remove</button></div>
+<div class="ctrl-toggles"><button id="surf-import" title="A surface modelled in Rhino or Blender, as an OBJ file in metres">import surface (.obj)</button><input type="file" id="surf-file" accept=".obj" style="display:none"></div>
+<div id="surf-panel" style="display:none">
+<div class="ctrl-toggles" style="margin:4px 0"><button id="surf-place">place window</button><button id="surf-apply" class="tg-on">run on it</button></div>
+<div class="ctrl-row"><label>site length (m)</label><input type="number" id="surf-length" min="8" step="1" style="flex:1;min-width:0;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:2px;color:rgba(255,200,100,0.8);font:9px 'Courier New',monospace;padding:2px 4px"></div>
+<div class="ctrl-row"><label>still water at (m)</label><input type="number" id="surf-level" step="0.05" style="flex:1;min-width:0;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:2px;color:rgba(255,200,100,0.8);font:9px 'Courier New',monospace;padding:2px 4px"></div>
+<div id="surf-note" style="font-size:9px;color:rgba(255,255,255,0.45);line-height:1.5;margin:4px 0 2px"></div>
+</div>
 `,
     toggles: `<button id="toggle-waves" class="tg-on">waves</button><button id="toggle-diagram" class="tg-off">diagram</button><button id="toggle-smooth" class="tg-on">smooth</button>`,
     wire() {
@@ -2179,6 +2422,24 @@ registerModel({
       document.getElementById('erosion-thresh').addEventListener('input', function(){erosionThresh=parseFloat(this.value);document.getElementById('erosion-thresh-val').textContent=erosionThresh.toFixed(2);});
       document.getElementById('erosion-prob').addEventListener('input', function(){erosionProb=parseFloat(this.value);document.getElementById('erosion-prob-val').textContent=erosionProb.toFixed(3);});
 
+      {
+        const el = (id) => document.getElementById(id), on = (id, ev, fn) => { const e = el(id); if (e) e.addEventListener(ev, fn); };
+        const num = (id) => { const e = el(id), v = e ? parseFloat(e.value) : NaN; return isFinite(v) ? v : null; };
+        on('surf-import', 'click', function () { this.blur(); const f = el('surf-file'); if (f) { f.value = ''; f.click(); } });
+        on('surf-file', 'change', function () {
+          const file = this.files && this.files[0]; if (!file) return;
+          surfNote('reading ' + file.name + ' ...');
+          surfLoadLib(() => { const rd = new FileReader();
+            rd.onload = () => { try { const m = SURFACE.parseOBJ(String(rd.result)); if (surfUse(m, file.name)) surfNote(`${m.counts.triangles.toLocaleString()} triangles, read as ${m.up.toUpperCase()}-up. Turn the window so the sea is at its blue edge, set where still water stands, then run on it.`); } catch (e) { surfNote('That file could not be read: ' + e.message); } };
+            rd.readAsText(file); });
+        });
+        on('surf-place', 'click', function () { this.blur(); surfPlace(!surfUI.placing); });
+        on('surf-apply', 'click', function () { this.blur(); surfApply(); });
+        on('surf-remove', 'click', function () { this.blur(); siteRemove(); });
+        on('ob-material', 'change', function () { this.blur(); setObMaterial(obstacles[selectedIdx], this.value); });
+        on('surf-length', 'change', () => { const v = num('surf-length'); if (v && surfUI.win) { surfSetLength(Math.max(8, v)); siteSyncControls(); } });
+        on('surf-level', 'change', () => { const v = num('surf-level'); if (v !== null) { surfUI.level = v; siteSeaChanged(); } });
+      }
       document.getElementById('toggle-waves').addEventListener('click', function () { showWaves = !showWaves; coastUpdateToggles(); });
       document.getElementById('toggle-diagram').addEventListener('click', function () { showDiagram = !showDiagram; coastUpdateToggles(); });
       document.getElementById('toggle-smooth').addEventListener('click', function () { smoothWash = !smoothWash; updateBedBuffer(); coastUpdateToggles(); });
@@ -2195,14 +2456,15 @@ registerModel({
   },
   help: '4 nourish',
   drawUnderlay: drawWaveCrests,
-  drawOverlay() { if (showDiagram) drawWaveDiagram(); },   // over the particles, so the trails do not hide it
+  drawOverlay() { if (surfUI.placing && surfUI.ov) { surfDrawPlacing(); return; } drawMaterialZones(); if (showDiagram) drawWaveDiagram(); },   // over the particles, so the trails do not hide it
   updateToggles: coastUpdateToggles,
   // Both toggles are saved with the scene, so the page opens the way it was left.
-  viewState() { return { waves: showWaves, diagram: showDiagram, smooth: smoothWash }; },
+  viewState() { const o = { waves: showWaves, diagram: showDiagram, smooth: smoothWash }, t = siteState(); if (t) o.site = t; return o; },
   applyViewState(v) {
     if (typeof v.waves === 'boolean') showWaves = v.waves;
     if (typeof v.diagram === 'boolean') showDiagram = v.diagram;
     if (typeof v.smooth === 'boolean') smoothWash = v.smooth;
+    if (v.site) siteRestore(v.site); else if (coastTerrain) siteRemove();
     coastUpdateToggles();
   },
   render: { slowColor: '#ff44aa', fastColor: '#ddeeff', flowOpacity: 140 },
@@ -2214,10 +2476,10 @@ registerModel({
 
   // A nourishment is sand placed on the bed: the waves pass over it and it feeds the profile.
   // A structure is solid while its crest stands above the water (see structBlock()).
-  isSolid(ob) { return (ob.kind || 'structure') !== 'nourish' && obTop(ob) > conditions.waterLevel; },
+  isSolid(ob) { return obMaterial(ob) === 'rock' && obTop(ob) > conditions.waterLevel; },
   objectHeight: {
     default: STRUCT_TOP_M, min: -3, max: 5, step: 0.1,
-    applies: (ob) => (ob.kind || 'structure') !== 'nourish',
+    applies: (ob) => obMaterial(ob) === 'rock',          // a zone of sand or soft ground has no crest
     label: (t) => Math.abs(t) < 0.05 ? 'crest at datum' : `crest ${Math.abs(t).toFixed(1)} m ${t > 0 ? 'above' : 'below'} datum`,
     note: (t) => t > conditions.waterLevel ? 'Above the water now. It holds back the waves and the sand along the shore.'
       : `The water stands at ${conditions.waterLevel.toFixed(1)} m now, over the crest. Waves pass over it and part of the sand gets across.`,
@@ -2227,7 +2489,11 @@ registerModel({
     return { type: 'rect', kind: 'nourish', x, y, w: ghostSize, h: ghostSize * 0.6,
              rotation: 0, clips: [{ start: timelineLoopTime(), dur: DEFAULT_OBJ_DUR }] };
   },
+  // What the coast does with the shared surface tool (surface_ui.js): the sea is at the window's left edge.
+  surface: { hint: 'the sea is at the blue edge, the land at the far one', syncControls() { siteSyncControls(); } },
+  pointer(phase, x, y) { return surfUI.placing ? surfPointer(phase, x, y) : false; },
   key(k) {
+    if (surfUI.placing && k === 'Enter') { surfApply(); return true; }
     if (k === '4') { ghostType = 'nourish'; polyPoints = []; return true; }
     return false;
   },
@@ -2243,7 +2509,7 @@ registerModel({
   for (let k=0; k<80; k++) { simTime+=DT; buildSolidMask(); waveFieldStep(); }
   },
   step: coastalStep,
-  hud: coastalHud,
+  hud() { coastalHud(); siteHud(); matHud(); },
 
   rules: {
     get settleThresh() { return settleThresh; },

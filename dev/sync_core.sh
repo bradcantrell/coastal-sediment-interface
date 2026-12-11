@@ -3,7 +3,8 @@
 #
 #   dev/sync_core.sh [path-to-sediment-interface]   (default: ../sediment-interface)
 #
-# index.html (the interface) and its harness are owned by the public sediment-interface repo
+# index.html (the interface), its harness, and the surface reader and import tool (surface.js,
+# surface_ui.js) are owned by the public sediment-interface repo
 # and vendored here byte for byte. The harness is stored as dev/interface_harness.js, because
 # dev/headless_harness.js in this repo is the coastal model's own harness. dev/core.lock
 # records the commit and the hashes, and dev/site_checks.js fails the interface harness if
@@ -13,7 +14,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 src="${1:-$here/../sediment-interface}"
 # source path in sediment-interface : path here
-pairs=("index.html:index.html" "dev/headless_harness.js:dev/interface_harness.js")
+pairs=("index.html:index.html" "dev/headless_harness.js:dev/interface_harness.js" "surface.js:surface.js" "surface_ui.js:surface_ui.js")
 
 [ -d "$src/.git" ] || { echo "not a git checkout: $src" >&2; exit 1; }
 for p in "${pairs[@]}"; do

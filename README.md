@@ -315,6 +315,7 @@ New to it? Press **? guide** in the bottom left corner, or the `?` key, for a wa
 
 ```
 node dev/headless_harness.js index.html      # the coastal model and the export
+FAST=1 node dev/headless_harness.js          # the same without the two long groyne runs: about 3 minutes against 11
 node dev/interface_harness.js index.html     # the shared interface under this model
 ```
 

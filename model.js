@@ -2472,9 +2472,11 @@ registerModel({
         on('surf-file', 'change', function () {
           const file = this.files && this.files[0]; if (!file) return;
           surfNote('reading ' + file.name + ' ...');
-          surfLoadLib(() => { const rd = new FileReader();
-            rd.onload = () => { try { const m = SURFACE.parseOBJ(String(rd.result)); if (surfUse(m, file.name)) surfNote(`${m.counts.triangles.toLocaleString()} triangles, read as ${m.up.toUpperCase()}-up. Turn the window so the sea is at its blue edge, set where still water stands, then run on it.`); } catch (e) { surfNote('That file could not be read: ' + e.message); } };
-            rd.readAsText(file); });
+          surfReadFile(file, (err, m) => {
+            if (err) { surfNote('That file could not be read: ' + err.message); return; }
+            try { if (surfUse(m, file.name)) surfNote(`${m.counts.triangles.toLocaleString()} triangles, read as ${m.up.toUpperCase()}-up. Turn the window so the sea is at its blue edge, set where still water stands, then run on it.`); }
+            catch (e) { surfNote('That file could not be read: ' + e.message); }
+          });
         });
         on('surf-place', 'click', function () { this.blur(); surfPlace(!surfUI.placing); });
         on('surf-apply', 'click', function () { this.blur(); surfApply(); });

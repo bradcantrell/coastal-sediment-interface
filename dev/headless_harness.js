@@ -2101,6 +2101,55 @@ if (process.env.PROBE) {
     const gRange = app.run("(() => { const o = obstacles[0]; setObGrain(o, 50); const hi = obGrain(o); setObGrain(o, NaN); const def = obGrain(o); setObMaterial(o, 'rock'); return [hi, def, obGrain(o)]; })()");
     check(Math.abs(gBack - 0.12) < 1e-6 && gRange[0] === 2 && Math.abs(gRange[1] - 0.06) < 1e-6 && gRange[2] === null,
       "grain: a zone's grain is saved with the scene, kept within 0.05 to 2 mm, and cleared back to silt; rock has none", `${gBack} mm back, ${gRange.join(' / ')}`);
+
+    // A pocket beach (stage 3, step 3d): on a site the distance offshore is measured square to the shore.
+    // A crescent bay between two rock headlands, built on Dean's profile measured square to its own shore and
+    // on the model's own dry beach, is at rest under calm shore-normal waves and has to stay as it is.
+    app.run(`globalThis.__bay = (() => {
+      obstacles = [];
+      const cell = 2, A = deanA(conditions.d50), z = new Float32Array(NX * NY), W = NX * cell, H = NY * cell;
+      const yc = H / 2, half = 0.3 * H, sag = 0.6 * half, Rr = (half * half + sag * sag) / (2 * sag), xTip = 0.55 * W, cx = xTip + sag - Rr;
+      const shoreX = (y) => Math.abs(y - yc) < half ? cx + Math.sqrt(Rr * Rr - (y - yc) * (y - yc)) : xTip;
+      const pts = []; for (let y = 0; y <= H; y += 1) pts.push([shoreX(y), y]);
+      for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+        const x = (i + 0.5) * cell, y = (j + 0.5) * cell; let d2 = 1e18;
+        for (const q of pts) { const d = (q[0] - x) * (q[0] - x) + (q[1] - y) * (q[1] - y); if (d < d2) d2 = d; }
+        const d = Math.sqrt(d2) * (x < shoreX(y) ? 1 : -1);
+        z[i + NX * j] = 10 + (d >= 0 ? -A * Math.cbrt(d * d) : (-d * BEACH_SLOPE <= BERM_TOP_M ? BEACH_SLOPE * -d : BERM_TOP_M + (-d - BERM_TOP_M / BEACH_SLOPE) * DUNE_SLOPE));
+      }
+      setCoastTerrain({ z, cell, sea: 10, name: 'bay' });
+      const k = width / (cell * (NX + 2));
+      for (const y0 of [0, yc + half]) obstacles.push({ type: 'rect', kind: 'structure', material: 'rock', top: 3,
+        x: (xTip + 10) * k, y: (y0 + (yc - half) / 2) * k, w: 60 * k, h: (yc - half) * k, rotation: 0, clips: [{ start: 0, dur: 1e6 }] });
+      buildSolidMask(); solidMaskDirty = false; resetMorphology(); waveFieldStep();
+      const sx = (f) => shorelineXPx(Math.floor((yc + f * half) * k / DEPO_CELL), false, 0) / k;
+      return { curve: () => sx(0) - sx(0.85), mid: () => sx(0),
+        most: () => { let m = 0; for (let q = 0; q < morphGrid.length; q++) m = Math.max(m, Math.abs(morphGrid[q] + longGrid[q]) * M_PER_BED_UNIT); return m; },
+        net: () => { let s = 0; for (let q = 0; q < morphGrid.length; q++) s += morphGrid[q] + longGrid[q]; return s * M_PER_BED_UNIT; } };
+    })()`);
+    const bayRun = (days) => { for (let k = 0; k < days * 2; k++) app.run("waveFieldStep(); advanceBed(43200)"); return app.run("[__bay.curve(), __bay.mid(), __bay.most(), __bay.net()]"); };
+    const bay0 = app.run("[__bay.curve(), __bay.mid()]");
+    const bayRest = bayRun(60);
+    check(Math.abs(bayRest[0] - bay0[0]) < 1 && Math.abs(bayRest[1] - bay0[1]) < 1 && bayRest[2] < 0.15, "pocket beach: a bay built at rest stays as it is",
+      `the shoreline curves ${bay0[0].toFixed(1)} m between the middle of the bay and its flank, ${bayRest[0].toFixed(1)} m after 60 days; the middle moved ${(bayRest[1] - bay0[1]).toFixed(2)} m; the bed changed ${(bayRest[2] * 100).toFixed(0)} cm at most`);
+    // measured along the rows, as a straight beach is, the same bay is pulled straight: the reason for the step
+    app.run("shoreFollow = false; resetMorphology(); waveFieldStep()");
+    const bayOld = bayRun(60);
+    check(bayOld[0] < 0.6 * bay0[0] && bayOld[2] > 0.4, "pocket beach: with the distance measured along the rows the same bay is pulled straight",
+      `curve ${bay0[0].toFixed(1)} m to ${bayOld[0].toFixed(1)} m in 60 days, the bed changed ${bayOld[2].toFixed(2)} m at most`);
+    // and from that straightened bed the bay comes back, with the sand it has
+    app.run("shoreFollow = true");
+    const bayBack = bayRun(120);
+    check(Math.abs(bayBack[0] - bay0[0]) < 0.25 * bay0[0] && bayBack[2] < 0.6 * bayOld[2] && Math.abs(bayBack[3] - bayOld[3]) < 0.02 * Math.max(1, Math.abs(bayOld[3])) + 0.5,
+      "pocket beach: a bay that has been pulled straight comes most of the way back to its curve, with the sand it has",
+      `curve ${bayOld[0].toFixed(1)} m back to ${bayBack[0].toFixed(1)} m in 120 days (${bay0[0].toFixed(1)} m at rest); the bed stands ${bayBack[2].toFixed(2)} m from rest at most; net ${bayOld[3].toFixed(2)} m before and ${bayBack[3].toFixed(2)} m after`);
+    // on a straight shore the distance square to the shore is the distance along the row
+    app.run(`obstacles = []; setCoastTerrain({ z: globalThis.__sz, cell: 2, sea: 10, name: 'plane' }); buildSolidMask(); solidMaskDirty = false; resetMorphology(); waveFieldStep()`);
+    const straight = app.run(`(() => { shoreRefAt(0); const D = shoreDistance(0), mpp = REACH_CROSSSHORE / width; let worst = 0;
+      for (let gy = 2; gy < GH - 2; gy++) { const xs = shoreRefAt(gy); for (let gx = 0; gx < GW; gx++) worst = Math.max(worst, Math.abs(D[gy * GW + gx] - (xs - (gx + 0.5) * DEPO_CELL) * mpp)); }
+      return [worst, DEPO_CELL * mpp]; })()`);
+    check(straight[0] < 0.5 * straight[1], "pocket beach: on a straight shore the distance square to the shore is the distance along the row",
+      `${straight[0].toFixed(2)} m apart at most, with cells of ${straight[1].toFixed(2)} m`);
     app.run("obstacles = []; siteRemove()");
     Object.assign(app.cond, keepC);
     app.run(`buildSolidMask(); resizeCanvas(${W0s} + SIDEBAR_W, ${H0s}); windowResized(); resetMorphology(); waveFieldStep()`);

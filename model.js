@@ -689,6 +689,83 @@ function shoreLiveAt(gy) {
 }
 
 
+// THE DISTANCE TO THE SHORE ON A SITE (stage 3, step 3d, 2026-12-14). A row's waterline serves a
+// straight beach: every cell's distance offshore is measured along its row. On an imported site
+// the shore turns, and along a row that meets it at an angle the distance comes out too long, so
+// the target lies too deep there and the profile step fills the middle of a bay and cuts its
+// flanks: a pocket beach built at rest lost more than half its curve in 60 days. On a site the
+// distance is measured square to the shore instead: to the nearest point of the waterline of the
+// sea that faces offshore. The sea is the water joined to the offshore edge. Metres, positive in the sea and negative on land (a
+// pond behind the beach is land). Worked out from the bed without the morphology layer, as the
+// row waterlines are, once for a bed and a water level.
+const _shoreFields = new Map();
+let shoreFollow = true;                           // off: a site's rows are measured along the row, as before (for the checks)
+function shoreDistance(level) {
+  if (!coastTerrain || !GW || !GH) return null;
+  coastBaseCells();
+  const key = shoreSig + '|' + level + '|' + GW + '|' + GH + '|' + width + '|' + height;
+  let f = _shoreFields.get(key);
+  if (f !== undefined) return f;
+  if (_shoreFields.size > 3) _shoreFields.clear();
+  const n = GW * GH, zb = new Float32Array(n), sea = new Uint8Array(n);
+  const useGrid = userBedGrid && bedPoints.length >= 2;
+  for (let q = 0; q < n; q++) zb[q] = ((useGrid ? userBedGrid[q] : baseCell[q]) + (depoGrid ? depoGrid[q] : 0)) * M_PER_BED_UNIT - level;
+  const stack = [];
+  for (let gy = 0; gy < GH; gy++) if (zb[gy * GW] < 0) { sea[gy * GW] = 1; stack.push(gy * GW); }
+  while (stack.length) {
+    const q = stack.pop(), gx = q % GW, gy = (q - gx) / GW;
+    if (gx > 0      && !sea[q - 1]  && zb[q - 1]  < 0) { sea[q - 1] = 1;  stack.push(q - 1); }
+    if (gx < GW - 1 && !sea[q + 1]  && zb[q + 1]  < 0) { sea[q + 1] = 1;  stack.push(q + 1); }
+    if (gy > 0      && !sea[q - GW] && zb[q - GW] < 0) { sea[q - GW] = 1; stack.push(q - GW); }
+    if (gy < GH - 1 && !sea[q + GW] && zb[q + GW] < 0) { sea[q + GW] = 1; stack.push(q + GW); }
+  }
+  // the nearest waterline point of each cell, in cells: seeded where sea meets land, at the place
+  // between the two cell centres where the bed crosses the water level, then carried outward
+  const px = new Float32Array(n), py = new Float32Array(n), best = new Float64Array(n).fill(Infinity);
+  const dxm = DEPO_CELL * REACH_CROSSSHORE / Math.max(width, 1), dym = DEPO_CELL * REACH_ALONGSHORE / Math.max(height, 1);
+  const offer = (q, X, Y) => {
+    const gx = q % GW, gy = (q - gx) / GW, ex = (X - gx) * dxm, ey = (Y - gy) * dym, d = ex * ex + ey * ey;
+    if (d < best[q]) { best[q] = d; px[q] = X; py[q] = Y; }
+  };
+  let seeds = 0;
+  for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++) {
+    const q = gy * GW + gx;
+    // Only waterline that faces the sea: water on the offshore side, land on the other. The side or
+    // the back of a block of land standing in deep water (a quay, a corner the model lacks, the lee of
+    // an island) is not a beach, and counted as shore it drew sand off the beach to build one. A shore
+    // that turns still has a crossing like this in every row it passes through.
+    if (gx === GW - 1 || !sea[q] || sea[q + 1]) continue;
+    const a = zb[q], b = zb[q + 1], t = b >= 0 ? Math.max(0, Math.min(1, a / (a - b))) : 0.5;
+    offer(q, gx + t, gy); offer(q + 1, gx + t, gy); seeds++;
+  }
+  if (!seeds) { _shoreFields.set(key, null); return null; }
+  for (let pass = 0; pass < 2; pass++) {
+    for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++) {
+      const q = gy * GW + gx;
+      if (gx > 0 && best[q - 1] < Infinity) offer(q, px[q - 1], py[q - 1]);
+      if (gy > 0) {
+        if (best[q - GW] < Infinity) offer(q, px[q - GW], py[q - GW]);
+        if (gx > 0 && best[q - GW - 1] < Infinity) offer(q, px[q - GW - 1], py[q - GW - 1]);
+        if (gx < GW - 1 && best[q - GW + 1] < Infinity) offer(q, px[q - GW + 1], py[q - GW + 1]);
+      }
+    }
+    for (let gy = GH - 1; gy >= 0; gy--) for (let gx = GW - 1; gx >= 0; gx--) {
+      const q = gy * GW + gx;
+      if (gx < GW - 1 && best[q + 1] < Infinity) offer(q, px[q + 1], py[q + 1]);
+      if (gy < GH - 1) {
+        if (best[q + GW] < Infinity) offer(q, px[q + GW], py[q + GW]);
+        if (gx < GW - 1 && best[q + GW + 1] < Infinity) offer(q, px[q + GW + 1], py[q + GW + 1]);
+        if (gx > 0 && best[q + GW - 1] < Infinity) offer(q, px[q + GW - 1], py[q + GW - 1]);
+      }
+    }
+  }
+  f = new Float32Array(n);
+  for (let q = 0; q < n; q++) f[q] = Math.sqrt(best[q]) * (sea[q] ? 1 : -1);
+  _shoreFields.set(key, f);
+  return f;
+}
+
+
 /** Soulsby (1997) settling velocity for a quartz grain, m/s. */
 function settlingVelocity(d50mm) {
   const d = Math.max(d50mm, 0.05) / 1000;
@@ -966,14 +1043,21 @@ function morphologyStep(dtModel) {
   const grains = matOwn ? matGrain : null;
   const a15 = grains ? new Map() : null;             // A^(3/2) by grain size, worked out once a step
   const A15 = Math.pow(A, 1.5);
-  if (grains || _morphScratch.eUsed) { E.fill(0); _morphScratch.eUsed = !!grains; }
+  // On a site the distance offshore is measured square to the shore (shoreDistance), and the
+  // exchange along the shore then works on what the bed lacks of its target, as the exchange
+  // across it does: the target itself turns with the shore, and levelling the bed from row to
+  // row would straighten it.
+  shoreRefAt(0);                                     // the bed's signature, before the fields are looked up
+  const Dref = coastTerrain && shoreFollow ? shoreDistance(meanSeaLevel()) : null;
+  const Dlive = Dref && stormNow > 0 ? (shoreDistance(conditions.waterLevel) || Dref) : Dref;
+  if (grains || Dref || _morphScratch.eUsed) { E.fill(0); _morphScratch.eUsed = !!(grains || Dref); }
   coastBaseCells();
 
   for (let gy = 0; gy < GH; gy++) {
     const xShore = shoreRefAt(gy);
-    if (xShore === null) continue;
+    if (xShore === null && !Dref) continue;
     const xLive = stormNow > 0 ? shoreLiveAt(gy) : xShore;
-    if (xLive === null) continue;
+    if (xLive === null && !Dref) continue;
     const y = (gy + 0.5) * DEPO_CELL;
     // The profile moves with the sand the drift has brought or taken: the longshore layer's
     // volume in this row, spread over the active height (closure depth to berm top), is how
@@ -998,9 +1082,9 @@ function morphologyStep(dtModel) {
         const g = grains[gy * GW + gx];
         let c15 = A15;
         if (g > 0) { c15 = a15.get(g); if (c15 === undefined) { c15 = Math.pow(0.067 * Math.pow(Math.max(settlingVelocity(g) * 100, 0.1), 0.44), 1.5); a15.set(g, c15); } }
-        const Y = (xShore - (gx + 0.5) * DEPO_CELL) * xMPerPx - shift;
+        const Y = (Dref ? Dref[gy * GW + gx] : (xShore - (gx + 0.5) * DEPO_CELL) * xMPerPx) - shift;
         if (Y <= 0) { Ae[gx] = Math.pow(c15, 2 / 3); continue; }
-        I += c15 * (Y - Yp); Yp = Y;
+        if (Y > Yp) { I += c15 * (Y - Yp); Yp = Y; }
         Ae[gx] = Math.pow(I, 2 / 3) / Math.cbrt(Y * Y);
       }
     }
@@ -1017,10 +1101,11 @@ function morphologyStep(dtModel) {
         const fade0 = (CLOSURE_FADE_END * hClose - (conditions.waterLevel - z)) / ((CLOSURE_FADE_END - 0.5) * hClose);
         if (fade0 <= 0 || R[gy * GW + gx] === 0) { u[gx] = 0; act[gx] = 1; mob[gx] = 0; any = true; continue; }
       }
-      const Y = (xShore - x) * xMPerPx - shift;
-      const Yl = (xLive - x) * xMPerPx - shift;
+      const Y = (Dref ? Dref[gy * GW + gx] : (xShore - x) * xMPerPx) - shift;
+      const Yl = (Dref ? Dlive[gy * GW + gx] : (xLive - x) * xMPerPx) - shift;
       let zEq = equilibriumZ(Y, stormNow, A, Yl);
       if (own && Ae[gx] !== A) { const zOwn = equilibriumZ(Y, stormNow, Ae[gx], Yl); E[gy * GW + gx] = zOwn - zEq; zEq = zOwn; }
+      if (Dref) E[gy * GW + gx] = zEq;
       const du0 = z - zEq;
       // Waves cut the bed only as high as they reach: WAVE_REACH_PER_HS x Hs above the live
       // water level. Above that the bed is dry and is lowered only by slumping (below).
@@ -2371,7 +2456,7 @@ registerModel({
       `<p>These four set how the moving grains you see behave. <b>settle thresh</b> is the speed below which a grain can settle, and <b>settle prob</b> is how likely it is to settle each moment once it is that slow. <b>erode thresh</b> and <b>erode prob</b> are the same for lifting a deposit back up. <b>reset</b> puts them back.</p>` },
     { id: 'coast-site', after: 'coast-physics', target: '#surf-import', title: 'A shore of your own', text:
       `<p><b>import surface</b> brings in a shore of your own, a surface modeled in Rhino or Blender and saved as an OBJ file in meters. The file is read in your browser and is not uploaded. The whole model appears from above with a window on it. Drag the window onto the stretch of shore you want and turn it with the round handle so the sea is at the edge drawn bright and the land is at the far one. Set the <b>site length</b> in meters, and set <b>still water at</b> to the height in the model where the sea stands on a calm day.</p>
-       <p><b>run on it</b> starts the waves on that ground. The surface you bring in is where the beach starts. The waves then work on it and it moves toward the shape a beach of that sand settles into, quickly where the waves break and not at all in deep water. A breakwater or a seawall that you modeled as its own object, separate from the ground, comes in as a rock object with its own outline and crest. You can move it, lower it or give it another material.</p>
+       <p><b>run on it</b> starts the waves on that ground. The surface you bring in is where the beach starts. The waves then work on it and it moves toward the shape a beach of that sand settles into, quickly where the waves break and not at all in deep water. That shape is measured square to the shore, so a beach that curves between two headlands keeps its curve. A breakwater or a seawall that you modeled as its own object, separate from the ground, comes in as a rock object with its own outline and crest. You can move it, lower it or give it another material.</p>
        <p>While a site is loaded the bed editor is hidden, and ground the model does not cover is treated as high dry land. The site is saved with the scene in your browser, and <b>export case</b> writes it at its real size.</p>` },
   ],
 

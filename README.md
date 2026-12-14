@@ -291,7 +291,7 @@ the land at the far one, and **site length** sets its real size. The grid keeps 
 it, so it becomes the datum the water level, the surge and the crests are measured from.
 
 The imported surface is the start, not the resting shape. The waves act on it and it relaxes
-toward the equilibrium profile hung from its own waterline, row by row, at the rates above.
+toward the equilibrium profile hung from its own waterline, at the rates above.
 Below the depth of closure nothing moves. Ground the model does not cover is dry land 4 m
 above still water. Objects in the model that are not ground (the ground is the group named
 terrain, ground, site or the like, or else the largest one) come in as rock objects with their outline and their crest, and can be
@@ -299,9 +299,20 @@ moved, lowered, given another material or deleted. The site is saved with the sc
 height grid. The importer and the placing tool are the river's (`surface.js`,
 `surface_ui.js`), vendored with the shared interface.
 
-Limits. The equilibrium is still the model's one profile per row, so a pocket beach or a
-shore that faces two ways is pulled toward a straight beach. The sea must be on one edge of
-the window. The bed editor is hidden on a site.
+On a site the distance offshore that the profile hangs from is measured square to the shore,
+to the nearest point of the sea's waterline that faces offshore (`shoreDistance`), where the drawn beach measures
+it along the row. The sea is the water joined to the offshore edge, so a pond behind the
+beach counts as land, and the side or the back of land that stands in deep water is not a shore. The exchange along the shore then works on what the bed lacks of its
+target, as the exchange across it does. Together these let a curved shore rest as a curve. A
+crescent bay between two rock headlands, built at rest, keeps its shoreline to the meter
+over 60 days. Measured along the rows, as it was before, the same bay lost two thirds of its
+curve (19 m to 6.5 m) with up to 0.76 m of bed change, and that is what used to pull a pocket
+beach straight. On a straight shore the two distances are the same.
+
+Limits. The waves still march in along x, the drift is worked out row by row, and sand
+slumps along the row, so only the resting profile follows the shore. A beach that faces away
+from the offshore edge gets the right resting shape and the wrong waves. The sea must be on
+one edge of the window. The bed editor is hidden on a site.
 
 ## Units and orientation
 

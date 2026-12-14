@@ -252,17 +252,33 @@ selected object. The material sets how fast the ground inside the object's outli
 | Material | Rate | What it is |
 |---|---|---|
 | rock or concrete | 0 | The structure the coast has always had. The ground under it does not move, nothing slumps off it, and while its crest is above the water it stops the waves and the drift |
-| sand | 1 | A zone of ground that moves at the model's own rate |
-| soft fill or mud | 3 | A zone of ground that moves three times as fast |
+| sand | 1 | A zone of ground that moves at the model's own rate, toward the profile of its own grain |
+| soft fill or mud | 3 | A zone of ground that moves three times as fast, toward the flat profile of silt |
 
 Sand and soft ground are zones, not bodies. The waves and the drift pass over them and they
 have no crest. The rate multiplies the mobility of each cell in the profile step, across and
 along the shore, and the exchange across a face takes the slower of its two cells, so sand is
 conserved whatever the materials are. The drift's own deposit goes to the ground that can
 move, in proportion to its rate, and none to rock. Where outlines overlap rock wins, then
-soft. A soft zone has no resting shape of its own. It reaches the same equilibrium as the
-sand around it, sooner. In an XBeach export rock is hard ground as before, and a soft zone is
-written as ordinary sand.
+soft.
+
+Each zone also has a grain size, the **grain (mm)** box under **made of**, and the grain gives
+the zone a resting shape of its own. A sand zone takes the beach's grain until it is given
+one, so it changes nothing by default. Soft ground is 0.06 mm silt unless it is given another
+grain. The profile step works each cell toward Dean's profile, and Dean's profile comes from
+one rule, that a grain size fixes the wave energy lost per volume of water, which gives
+d(h^(3/2))/dy = A^(3/2). In a row that crosses a zone the model carries that rule through the
+changing A, so the depth is h^(3/2) = the sum of A^(3/2) dy out from the waterline. The target
+is one continuous curve through the zone's edges, steeper inside coarse sand and flatter
+inside silt (0.6 mm sand falls 1.17 m between 10 and 40 m out, the 0.3 mm beach 0.85 m and
+silt 0.24 m). The exchange along the shore leaves the difference between a zone's shape and
+the beach's alone, so a zone keeps its shape beside rows that have none. Rows with no zone
+of another grain run exactly as before.
+
+The grain belongs to the place and not to the sand. The model has one sediment class, so
+sand that leaves a zone is the beach's sand from there on. The beach face above the
+waterline keeps the one slope it has for every grain. In an XBeach export rock is hard ground
+as before, and a zone is written as ordinary sand whatever its grain.
 
 ## An imported site
 

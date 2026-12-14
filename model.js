@@ -952,13 +952,21 @@ function morphologyStep(dtModel) {
     _morphScratch.Z = new Float64Array(GW * GH);      // the bed after the cross-shore step, m
     _morphScratch.M = new Uint8Array(GW * GH);        // 1 where it can move along the shore
     _morphScratch.MB = new Float32Array(GW * GH);     // and how freely: the cell's mobility (depth and material)
+    _morphScratch.E = new Float32Array(GW * GH);      // how far a zone's own resting shape lies from the beach's, m
+    _morphScratch.Ae = new Float64Array(GW);          // the profile coefficient of each cell in a row with a zone of its own grain
     const n = Math.max(GW, GH);
     Object.assign(_morphScratch, { cu: new Float64Array(n), cn: new Float64Array(n), cd: new Float64Array(n),
       cl: new Float64Array(n), cp: new Float64Array(n), cr: new Float64Array(n) });
   }
-  const { u, un, diag, low, up, rhs, act, mob, zr, Z, M, MB, colAny } = _morphScratch;
+  const { u, un, diag, low, up, rhs, act, mob, zr, Z, M, MB, E, Ae, colAny } = _morphScratch;
   M.fill(0); MB.fill(0); colAny.fill(0);
   const R = coastMaterials();                        // how fast each cell's ground moves (MATERIALS)
+  // A zone with a grain of its own rests on its own profile (matGrain, see MATERIALS). Rows with none
+  // run exactly as before.
+  const grains = matOwn ? matGrain : null;
+  const a15 = grains ? new Map() : null;             // A^(3/2) by grain size, worked out once a step
+  const A15 = Math.pow(A, 1.5);
+  if (grains || _morphScratch.eUsed) { E.fill(0); _morphScratch.eUsed = !!grains; }
   coastBaseCells();
 
   for (let gy = 0; gy < GH; gy++) {
@@ -977,6 +985,26 @@ function morphologyStep(dtModel) {
     for (let gx = 0; gx < GW; gx++) vLong += longGrid[gy * GW + gx];
     const shift = vLong * M_PER_BED_UNIT * dx / (hClose + BERM_TOP_M);
 
+    // Sand that changes across the profile. Dean's curve comes from one rule: a grain size fixes the
+    // wave energy lost per volume of water, which gives d(h^(3/2))/dy = A^(3/2). Carried through a
+    // changing A, the depth is h^(3/2) = the sum of A^(3/2) dy out from the waterline, and that is
+    // Dean's curve where A is one number. (Dean, Healy and Dommerholt 1993, Marine Geology 109, extend
+    // the profile to sand that is not uniform; their equation was not read against this one.) Each cell gets the A that puts Dean's curve through that depth, so the target below
+    // is unchanged in form, continuous across a zone's edge, and the storm cut scales with it.
+    const own = grains && matRows[gy];
+    if (own) {
+      let I = 0, Yp = 0;
+      for (let gx = GW - 1; gx >= 0; gx--) {
+        const g = grains[gy * GW + gx];
+        let c15 = A15;
+        if (g > 0) { c15 = a15.get(g); if (c15 === undefined) { c15 = Math.pow(0.067 * Math.pow(Math.max(settlingVelocity(g) * 100, 0.1), 0.44), 1.5); a15.set(g, c15); } }
+        const Y = (xShore - (gx + 0.5) * DEPO_CELL) * xMPerPx - shift;
+        if (Y <= 0) { Ae[gx] = Math.pow(c15, 2 / 3); continue; }
+        I += c15 * (Y - Yp); Yp = Y;
+        Ae[gx] = Math.pow(I, 2 / 3) / Math.cbrt(Y * Y);
+      }
+    }
+
     let any = false;
     for (let gx = 0; gx < GW; gx++) {
       const x = (gx + 0.5) * DEPO_CELL;
@@ -990,7 +1018,10 @@ function morphologyStep(dtModel) {
         if (fade0 <= 0 || R[gy * GW + gx] === 0) { u[gx] = 0; act[gx] = 1; mob[gx] = 0; any = true; continue; }
       }
       const Y = (xShore - x) * xMPerPx - shift;
-      const du0 = z - equilibriumZ(Y, stormNow, A, (xLive - x) * xMPerPx - shift);
+      const Yl = (xLive - x) * xMPerPx - shift;
+      let zEq = equilibriumZ(Y, stormNow, A, Yl);
+      if (own && Ae[gx] !== A) { const zOwn = equilibriumZ(Y, stormNow, Ae[gx], Yl); E[gy * GW + gx] = zOwn - zEq; zEq = zOwn; }
+      const du0 = z - zEq;
       // Waves cut the bed only as high as they reach: WAVE_REACH_PER_HS x Hs above the live
       // water level. Above that the bed is dry and is lowered only by slumping (below).
       // Sand can be put back higher than it can be cut, up to the berm top, so a beach
@@ -1152,7 +1183,9 @@ function morphologyStep(dtModel) {
       // set by the transport and the shoreline feedback, and smoothing it here undid the
       // fillet as fast as the drift built it, into morphGrid, so the two layers grew apart
       // while the bed hardly moved.
-      cl[gy] = -fU; cp[gy] = -fD; cd[gy] = 1 + fU + fD; cr[gy] = cu[gy] = Z[q] - longGrid[q] * M_PER_BED_UNIT;
+      // Nor is a zone's own resting shape: where it lies above or below the beach's, that step
+      // from row to row is the shape itself and is not evened out (E is zero everywhere else).
+      cl[gy] = -fU; cp[gy] = -fD; cd[gy] = 1 + fU + fD; cr[gy] = cu[gy] = Z[q] - longGrid[q] * M_PER_BED_UNIT - E[q];
     }
     if (!any) continue;
     for (let gy = 1; gy < GH; gy++) {
@@ -1249,11 +1282,31 @@ function cercQ(Hb, alpha) {
 // it stands above the water. Sand moves at the model's own rate. Soft fill or mud moves three
 // times as fast. Sand and soft are zones of ground, not bodies: the waves and the drift pass over
 // them and they have no crest. Where outlines overlap, rock wins, then soft.
+//
+// Each zone has a grain size (stage 3, step 3c, 2026-12-14), and with it a resting shape of its own:
+// the profile the waves work the ground toward is Dean's for that grain inside the outline (see
+// morphologyStep). A sand zone takes the beach's grain until it is given one. Soft ground is silt,
+// SOFT_GRAIN, unless it is given another: about 0.7 m of water 100 m out, where 0.3 mm sand has 2.6 m.
+// The grain belongs to the place and not to the sand: what leaves a zone is the beach's sand from
+// there on (the model has one sediment class).
+const SOFT_GRAIN = 0.06, GRAIN_MIN = 0.05, GRAIN_MAX = 2;
 const MATERIALS = {
   rock: { rate: 0, label: 'rock or concrete', note: 'Does not move, and holds the ground under it. Stops the waves and the drift while its crest is above the water.' },
-  sand: { rate: 1, label: 'sand', note: 'Ground that moves at the beach\'s own rate. The waves pass over it.' },
-  soft: { rate: 3, label: 'soft fill or mud', note: 'Ground that moves three times as fast as sand. The waves pass over it.' },
+  sand: { rate: 1, label: 'sand', note: 'Ground that moves at the beach\'s own rate, toward the profile of its own grain. Coarser sand rests steeper. The waves pass over it.' },
+  soft: { rate: 3, label: 'soft fill or mud', note: 'Ground that moves three times as fast as sand, toward the flat profile of its fine grain. The waves pass over it.' },
 };
+/** The grain a zone is made of, mm: its own, or the beach's for sand and SOFT_GRAIN for soft ground. Null for rock. */
+function obGrain(ob) {
+  const m = obMaterial(ob);
+  if (!m || m === 'rock') return null;
+  return ob.grain > 0 ? ob.grain : m === 'soft' ? SOFT_GRAIN : conditions.d50;
+}
+function setObGrain(ob, mm) {
+  const m = obMaterial(ob);
+  if (!m || m === 'rock') return;
+  if (mm > 0 && isFinite(mm)) ob.grain = Math.max(GRAIN_MIN, Math.min(GRAIN_MAX, +mm)); else delete ob.grain;
+  matLast = null;
+}
 function obMaterial(ob) {
   if (!ob || (ob.kind || 'structure') === 'nourish') return null;
   return MATERIALS[ob.material] ? ob.material : 'rock';
@@ -1270,11 +1323,13 @@ let matLast = null;
 function matHud() {
   if (typeof document === 'undefined') return;
   const sel = document.getElementById('ob-material'); if (!sel) return;
-  const ob = obstacles[selectedIdx], m = obMaterial(ob), key = ob ? selectedIdx + ':' + m : 'none';
+  const ob = obstacles[selectedIdx], m = obMaterial(ob), gr = obGrain(ob), key = ob ? selectedIdx + ':' + m + ':' + gr : 'none';
   if (key === matLast) return;
   matLast = key;
   sel.disabled = !m;
   if (m) sel.value = m;
+  const box = document.getElementById('ob-grain');
+  if (box && document.activeElement !== box) { box.disabled = gr == null; box.value = gr == null ? '' : (+gr.toFixed(2)); }
   const note = document.getElementById('ob-material-note');
   if (note) note.textContent = m ? MATERIALS[m].note : ob ? 'A nourishment places sand. It has no material of its own.' : 'Select an object to say what it is made of.';
 }
@@ -1295,25 +1350,31 @@ function drawMaterialZones() {
   }
 }
 // The rate per bed cell: 1 where nothing is drawn. Rebuilt when an object or its material changes.
-let matGrid = null, matSig = null;
+// matGrain is the grain of each bed cell in mm where a zone's differs from the beach's, 0 elsewhere;
+// matRows marks the rows that have such a cell, and matOwn says whether any row does.
+let matGrid = null, matSig = null, matGrain = null, matRows = null, matOwn = false;
 function coastMaterials() {
   if (!GW || !GH) return null;
-  if (!matGrid || matGrid.length !== GW * GH) { matGrid = new Float32Array(GW * GH); matSig = null; }
+  if (!matGrid || matGrid.length !== GW * GH) { matGrid = new Float32Array(GW * GH); matGrain = new Float32Array(GW * GH); matRows = new Uint8Array(GH); matSig = null; }
   const act = obstacles.filter(o => isObstacleActive(o) && obMaterial(o));
-  const sig = JSON.stringify([GW, GH, cellW, cellH, act.map(o => [o.type, o.x, o.y, o.w, o.h, o.size, o.rotation, obMaterial(o), o.points])]);
+  const sig = JSON.stringify([GW, GH, cellW, cellH, act.map(o => [o.type, o.x, o.y, o.w, o.h, o.size, o.rotation, obMaterial(o), obGrain(o), o.points])]);
   if (sig === matSig) return matGrid;
   matSig = sig;
-  matGrid.fill(1);
+  matGrid.fill(1); matGrain.fill(0); matRows.fill(0); matOwn = false;
   if (!act.length) return matGrid;
-  const flow = new Float32Array(SIZE).fill(1), rank = new Uint8Array(SIZE);
+  const flow = new Float32Array(SIZE).fill(1), rank = new Uint8Array(SIZE), grain = new Float32Array(SIZE);
   const order = { sand: 1, soft: 2, rock: 3 };
   for (const ob of act) {
-    const m = obMaterial(ob), k = order[m];
-    obstacleCells(ob, (c) => { if (k > rank[c]) { rank[c] = k; flow[c] = MATERIALS[m].rate; } });
+    const m = obMaterial(ob), k = order[m], g = obGrain(ob), gOwn = g != null && Math.abs(g - conditions.d50) > 1e-6 ? g : 0;
+    obstacleCells(ob, (c) => { if (k > rank[c]) { rank[c] = k; flow[c] = MATERIALS[m].rate; grain[c] = gOwn; } });
   }
   for (let gy = 0; gy < GH; gy++) {
     const j = Math.min(NY + 1, Math.round((gy + 0.5) * DEPO_CELL / cellH));
-    for (let gx = 0; gx < GW; gx++) matGrid[gy * GW + gx] = flow[IX(Math.min(NX + 1, Math.round((gx + 0.5) * DEPO_CELL / cellW)), j)];
+    for (let gx = 0; gx < GW; gx++) {
+      const c = IX(Math.min(NX + 1, Math.round((gx + 0.5) * DEPO_CELL / cellW)), j);
+      matGrid[gy * GW + gx] = flow[c];
+      if (grain[c] > 0) { matGrain[gy * GW + gx] = grain[c]; matRows[gy] = 1; matOwn = true; }
+    }
   }
   return matGrid;
 }
@@ -2286,7 +2347,8 @@ registerModel({
     { id: 'coast-material', after: 'draw', target: '#ob-material', title: 'What an object is made of', text:
       `<p>Every object is made of something, and <b>made of</b> sets it for the object you have selected. <b>rock or concrete</b> is the groyne or the breakwater you have already met. It does not move, it holds the ground under it, and while its crest stands above the water it stops the waves, and it stops sand from moving past it along the shore.</p>
        <p><b>sand</b> and <b>soft fill or mud</b> are patches of ground rather than walls. The waves pass over them and they have no crest. Sand moves at the same pace as the beach around it. Soft ground moves about three times as fast, so a soft patch is the first part of the shore to be reshaped. Both are drawn filled, sand in pale yellow and soft ground in brown.</p>
-       <p>The model changes how fast the ground inside the outline moves and nothing else. Soft ground does not get a resting shape of its own, so in the end it settles to the same beach as the sand around it.</p>` },
+       <p>A patch also has a grain size, in the <b>grain (mm)</b> box under <b>made of</b>, and the grain sets how steep the ground inside the outline comes to rest. On a beach coarse sand rests steeper and fine sand rests flatter. A sand patch starts with the grain of the beach around it, so it changes nothing until you give it a different grain. A patch of soft ground starts as silt, which rests much flatter than the beach. Give a sand patch a coarser grain and over the following weeks of model time the ground inside it steepens while the beach beside it keeps its own slope.</p>
+       <p>The grain belongs to the place and not to the sand. Sand that leaves the outline becomes ordinary beach sand, and sand that enters it takes on the patch's grain.</p>` },
     { id: 'coast-view', after: 'toggles', target: ['#toggle-waves', '#toggle-smooth'], title: 'Waves and the wash', text:
       `<p><b>waves</b> draws the wave crests the model works out. They close up as the water gets shallow, bend as they come in at an angle, and turn white where the model has them breaking. Where a groyne or a breakwater stands there is a gap in the crests.</p>
        <p><b>smooth</b> softens the colored wash that shows where the beach has changed. Warm colors show sand building up and blue shows it wearing away. Turn it off to see the cells the model works on.</p>` },
@@ -2384,6 +2446,7 @@ registerModel({
 <div class="ctrl-row"><label>erode prob <span class="val" id="erosion-prob-val">0.02</span></label><input type="range" id="erosion-prob" min="0.005" max="0.1" value="0.02" step="0.005"></div>
 <div class="sect-label">object material</div>
 <div class="ctrl-row"><label>made of</label><select id="ob-material" disabled title="What the selected object is made of" style="flex:1;min-width:0;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:2px;color:rgba(255,255,255,0.8);font:inherit;padding:2px 3px"><option value="rock">rock or concrete</option><option value="sand">sand</option><option value="soft">soft fill or mud</option></select></div>
+<div class="ctrl-row"><label>grain (mm)</label><input type="number" id="ob-grain" disabled min="0.05" max="2" step="0.01" title="The grain size of the selected zone. It sets the profile the ground inside the outline rests on. Clear the box to go back to the beach's sand, or to silt for soft ground." style="width:56px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:2px;color:rgba(255,255,255,0.8);font:inherit;padding:2px 3px"></div>
 <div id="ob-material-note" style="font-size:9px;color:rgba(255,255,255,0.45);line-height:1.5;margin:2px 0 4px">Select an object to say what it is made of.</div>
 <div class="sect-label">site <button class="reset-btn" id="surf-remove" style="display:none">remove</button></div>
 <div class="ctrl-toggles"><button id="surf-import" title="A surface modelled in Rhino or Blender, as an OBJ file in metres">import surface (.obj)</button><input type="file" id="surf-file" accept=".obj" style="display:none"></div>
@@ -2503,6 +2566,7 @@ registerModel({
         on('surf-apply', 'click', function () { this.blur(); surfApply(); });
         on('surf-remove', 'click', function () { this.blur(); siteRemove(); });
         on('ob-material', 'change', function () { this.blur(); setObMaterial(obstacles[selectedIdx], this.value); });
+        on('ob-grain', 'change', function () { this.blur(); setObGrain(obstacles[selectedIdx], parseFloat(this.value)); });
         on('surf-length', 'change', () => { const v = num('surf-length'); if (v && surfUI.win) { surfSetLength(Math.max(8, v)); siteSyncControls(); } });
         on('surf-level', 'change', () => { const v = num('surf-level'); if (v !== null) { surfUI.level = v; siteSeaChanged(); } });
       }

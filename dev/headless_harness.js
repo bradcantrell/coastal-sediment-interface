@@ -2029,6 +2029,7 @@ if (process.env.PROBE) {
       for (const [m, j] of [['rock', 15], ['sand', 35], ['soft', 55]])
         obstacles.push({ type: 'rect', kind: 'structure', material: m, x: 85 * cellW, y: (j + 0.5) * cellH, w: 70 * cellW, h: 13 * cellH, rotation: 0, clips: [{ start: 0, dur: 1e6 }] });
       setObMaterial(obstacles[0], 'rock');
+      setObGrain(obstacles[2], conditions.d50);      // the beach's own grain here, so only the rate differs (its own grain is checked below)
       buildSolidMask(); solidMaskDirty = false; resetMorphology(); waveFieldStep()`);
     const kinds = app.run(`obstacles.map(o => [obMaterial(o), obIsSolid(o), obHasHeight(o)])`);
     const zNow = () => app.run(`[15, 35, 55, 75].map(j => { const r = []; for (let i = 62; i <= 96; i++) r.push(bedMeters((i + 0.5) * cellW, (j + 0.5) * cellH)); return r; })`);
@@ -2049,7 +2050,7 @@ if (process.env.PROBE) {
     //  there read 0.0091 to 0.0093 m against 0.0083 to 0.0091 from run to run; at ten days the two agree)
     check(Math.abs(sand / bare - 1) < 0.2 && Math.abs(sandL / bareL - 1) < 0.05, "materials: a sand zone moves at the beach's own rate",
       `${sand.toFixed(4)} m in the zone, ${bare.toFixed(4)} m with no object in 2 hours; ${sandL.toFixed(3)} m and ${bareL.toFixed(3)} m in 10 days`);
-    check(soft / bare > 2.5 && soft / bare < 3.3 && Math.abs(softL / bareL - 1) < 0.05, "materials: soft ground moves three times as fast as sand, toward the same beach",
+    check(soft / bare > 2.5 && soft / bare < 3.3 && Math.abs(softL / bareL - 1) < 0.05, "materials: soft ground of the beach's own grain moves three times as fast as sand, toward the same beach",
       `${soft.toFixed(4)} m in the zone, ${bare.toFixed(4)} m with no object in 2 hours: ${(soft / bare).toFixed(2)} times; ${softL.toFixed(3)} m and ${bareL.toFixed(3)} m in 10 days`);
     check(Math.abs(tot[0]) < 0.02 * tot[1], "materials: what leaves one cell lands in another whatever the materials", `net ${tot[0].toFixed(3)} m over the grid against ${tot[1].toFixed(1)} m moved`);
     // the material is part of the object, so it is saved with the scene
@@ -2057,6 +2058,49 @@ if (process.env.PROBE) {
     app.run("obstacles = []"); globalThis.__sc = JSON.parse(sc); app.run("applySavedScene(globalThis.__sc)");
     const back = app.run("obstacles.map(o => obMaterial(o))");
     check(back.join() === 'rock,sand,soft', "materials: an object's material is saved with the scene", back.join());
+
+    // A zone's grain (stage 3, step 3c): the ground inside the outline rests on the profile of its own grain.
+    // Coarse sand, soft ground at its silt, and a row with nothing, each over the whole active profile.
+    app.run(`obstacles = [];
+      for (const [m, j, g] of [['sand', 15, 0.6], ['soft', 40, 0], ['sand', 65, 0]])
+        obstacles.push(Object.assign({ type: 'rect', kind: 'structure', material: m, x: 85 * cellW, y: (j + 0.5) * cellH, w: 70 * cellW, h: 13 * cellH, rotation: 0, clips: [{ start: 0, dur: 1e6 }] }, g ? { grain: g } : {}));
+      buildSolidMask(); solidMaskDirty = false; resetMorphology(); waveFieldStep()`);
+    const grainsSet = app.run("obstacles.map(o => obGrain(o))");
+    // the fall of the bed between 10 m and 40 m out from the row's waterline, and Dean's for a grain
+    const fall = () => app.run(`[15, 40, 65, 82].map(j => { const y = (j + 0.5) * cellH, xs = shoreRefAt(Math.floor(y / DEPO_CELL)), k = width / REACH_CROSSSHORE;
+      return bedMeters(xs - 10 * k, y) - bedMeters(xs - 40 * k, y); })`);
+    const dean = (g) => app.run(`0.067 * Math.pow(Math.max(settlingVelocity(${g}) * 100, 0.1), 0.44)`) * (Math.cbrt(1600) - Math.cbrt(100));
+    for (let k = 0; k < 80; k++) app.run("waveFieldStep(); advanceBed(43200)");       // 40 model days
+    const [fCoarse, fSoft, fSand, fBare] = fall();
+    const dCoarse = dean(0.6), dSoft = dean(0.06), dBeach = dean(app.cond.d50);
+    const tot2 = app.run("(() => { let s = 0, a = 0; for (let k = 0; k < morphGrid.length; k++) { s += morphGrid[k] + longGrid[k]; a += Math.abs(morphGrid[k] + longGrid[k]); } return [s * M_PER_BED_UNIT, a * M_PER_BED_UNIT]; })()");
+    check(Math.abs(grainsSet[0] - 0.6) < 1e-6 && Math.abs(grainsSet[1] - 0.06) < 1e-6 && Math.abs(grainsSet[2] - app.cond.d50) < 1e-6,
+      "grain: a zone has a grain size; soft ground is silt and a sand zone takes the beach's until it is given one", grainsSet.map(g => g.toFixed(2)).join(' / ') + ' mm');
+    check(Math.abs(fCoarse / dCoarse - 1) < 0.15 && fCoarse > 1.2 * fBare, "grain: a zone of coarse sand rests steeper than the beach, on Dean's profile for its grain",
+      `the bed falls ${fCoarse.toFixed(2)} m between 10 and 40 m out in 0.6 mm sand (Dean ${dCoarse.toFixed(2)} m), ${fBare.toFixed(2)} m on the beach (Dean ${dBeach.toFixed(2)} m)`);
+    check(Math.abs(fSoft - dSoft) < 0.12 && fSoft < 0.5 * fBare, "grain: soft ground rests flatter than the beach, on the profile of its silt",
+      `${fSoft.toFixed(2)} m between 10 and 40 m out (Dean for 0.06 mm ${dSoft.toFixed(2)} m), ${fBare.toFixed(2)} m on the beach`);
+    check(Math.abs(fSand - fBare) < 0.03 && Math.abs(fBare / dBeach - 1) < 0.15, "grain: a sand zone with no grain of its own is the beach, and the beach is on its own profile",
+      `${fSand.toFixed(2)} m in the zone, ${fBare.toFixed(2)} m with no object (Dean ${dBeach.toFixed(2)} m)`);
+    check(Math.abs(tot2[0]) < 0.02 * tot2[1], "grain: what leaves one cell lands in another whatever the grains", `net ${tot2[0].toFixed(3)} m over the grid against ${tot2[1].toFixed(1)} m moved`);
+    // A zone over part of the profile: the target is one curve through its edges, so the bed has no step there.
+    app.run(`obstacles = [{ type: 'rect', kind: 'structure', material: 'sand', grain: 0.6, x: 88 * cellW, y: 40.5 * cellH, w: 10 * cellW, h: 30 * cellH, rotation: 0, clips: [{ start: 0, dur: 1e6 }] }];
+      buildSolidMask(); solidMaskDirty = false; resetMorphology(); waveFieldStep()`);
+    for (let k = 0; k < 80; k++) app.run("waveFieldStep(); advanceBed(43200)");
+    const edge = app.run(`(() => { const y = 40.5 * cellH, r = []; for (let i = 70; i <= 99; i++) r.push(bedMeters((i + 0.5) * cellW, y)); let jump = 0, at = 0;
+      for (let i = 1; i < r.length - 1; i++) { const d = Math.abs(r[i + 1] - 2 * r[i] + r[i - 1]); if (d > jump) { jump = d; at = 70 + i; } }
+      const k = width / REACH_CROSSSHORE, xs = shoreRefAt(Math.floor(y / DEPO_CELL));
+      return [jump, at, (r[r.length - 1] - r[0]) / (r.length - 1), (xs - 83 * cellW) / k, (xs - 93 * cellW) / k]; })()`);
+    check(edge[0] < 0.08, "grain: a zone over part of the profile leaves no step in the bed at its edges",
+      `the bed bends ${(edge[0] * 100).toFixed(1)} cm at most from cell to cell (at column ${edge[1]}; it climbs ${(edge[2] * 100).toFixed(1)} cm a cell; the zone lies ${edge[4].toFixed(0)} to ${edge[3].toFixed(0)} m out)`);
+    // the grain is part of the object: saved, kept in range, and cleared back to what the material gives
+    app.run("obstacles = [{ type: 'rect', kind: 'structure', material: 'soft', grain: 0.12, x: 85 * cellW, y: 40.5 * cellH, w: 20 * cellW, h: 13 * cellH, rotation: 0, clips: [{ start: 0, dur: 1e6 }] }]");
+    const sc2 = JSON.stringify(app.run("captureScene()"));
+    app.run("obstacles = []"); globalThis.__sc = JSON.parse(sc2); app.run("applySavedScene(globalThis.__sc)");
+    const gBack = app.run("obGrain(obstacles[0])");
+    const gRange = app.run("(() => { const o = obstacles[0]; setObGrain(o, 50); const hi = obGrain(o); setObGrain(o, NaN); const def = obGrain(o); setObMaterial(o, 'rock'); return [hi, def, obGrain(o)]; })()");
+    check(Math.abs(gBack - 0.12) < 1e-6 && gRange[0] === 2 && Math.abs(gRange[1] - 0.06) < 1e-6 && gRange[2] === null,
+      "grain: a zone's grain is saved with the scene, kept within 0.05 to 2 mm, and cleared back to silt; rock has none", `${gBack} mm back, ${gRange.join(' / ')}`);
     app.run("obstacles = []; siteRemove()");
     Object.assign(app.cond, keepC);
     app.run(`buildSolidMask(); resizeCanvas(${W0s} + SIDEBAR_W, ${H0s}); windowResized(); resetMorphology(); waveFieldStep()`);

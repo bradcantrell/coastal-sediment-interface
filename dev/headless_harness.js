@@ -987,6 +987,22 @@ app.resetMorph();
 // ============================================================ PHASE 5: XBeach export
 console.log("\n=== xbeach export ===");
 {
+  // The result of a run (site.js, THE XBEACH RESULT): the page reruns its own beach for XBeach's time.
+  // Fed the interface's own change as XBeach's, the comparison finds them the same.
+  const s = app.run(`(() => { const keep = Object.assign({}, conditions);
+    Object.assign(conditions, { Hs: 3.4, Tp: 12, waterLevel: 0.8 });       // the storm: calm waves leave the beach as it is
+    const N = (XB_NX + 1) * (XB_NY + 1), zb0 = Array.from(xbCornerBed());
+    const base = { kind: 'xbeach-result', v: 1, nx: XB_NX, ny: XB_NY, dx: REACH_CROSSSHORE / XB_NX, tstop: 21600, morfac: 10, morphDays: 2.5, zb0, zb: zb0 };
+    const own = xbOpenResult(base);
+    const zb = zb0.map((z, k) => z + own.dzM[k]);
+    const again = xbOpenResult(Object.assign({}, base, { zb }));
+    const out = Object.assign({ moved: own.dzM.reduce((m, v) => Math.max(m, Math.abs(v)), 0) }, again.stats);
+    Object.assign(conditions, keep); xbResult = null; resetMorphology(); modelYears = 0; return out; })()`);
+  check(s && s.moved > 0.01 && s.r > 0.9999 && Math.abs(s.ampRatio - 1) < 1e-6 && Math.abs(s.depM - s.depX) < 1e-6,
+        "the XBeach comparison of the interface against its own change finds them the same",
+        s && `largest change ${s.moved.toFixed(3)} m, correlation ${s.r.toFixed(6)}, peak ${s.ampRatio.toFixed(6)}, deposit ${s.depM.toFixed(2)} and ${s.depX.toFixed(2)} m2/m`);
+
+
   const xb = app.buildXBeach({ hours: 6, morfac: 10 });
   const P = {};
   for (const line of xb.params.split("\n")) {

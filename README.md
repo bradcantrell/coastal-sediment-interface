@@ -120,6 +120,18 @@ settings back. Checked 2026-11-15 with a ZIP made by the page: `run.bat` on Wind
 XBeach in 96 s and wrote 21 output times of 121 x 41 values, as the case's README says, and
 prints a plain message when no XBeach is found. `run.sh` is checked with a stand-in binary.
 
+After the run, `python3 make_result.py` in the case folder writes `result.json`: the bed as sent
+(`bed.dep`), the last bed XBeach wrote (`zb.dat`), the wave height at the end (`H.dat`) and the scene.
+Python 3 and nothing else. The **open** button reads `result.json` like a scene file. The beach comes
+back, the interface runs its own beach from the drawing for the same morphological time (tstop times
+morfac), under the same waves, as `dev/headless_harness.js` scores it, and `site.js` shows three maps
+of the bed change (XBeach, the interface, the difference) with the numbers used below: over the middle
+rows, the correlation of the two profiles, the interface's peak as a share of XBeach's, and the sand
+deposited and eroded. Checked 2026-12-21 with a storm run on vlio (Hs 3.4 m, Tp 12 s, surge 0.8 m,
+24 h at morfac 10, no structures): correlation 0.80, peak 0.72 of XBeach's, deposit 42 against
+74 m2/m. That XBeach run deposited more than the recorded storm reference (46 m2/m), so the build or
+the setup differs from the one the references came from. Not looked into yet.
+
 Three conversions are easy to get backwards, so they are stated in the code:
 
 - **`posdwn = -1`** — bed elevations positive up, matching `bedZ`. The alternative is

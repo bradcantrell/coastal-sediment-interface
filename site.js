@@ -289,6 +289,47 @@ function xbRunSh() {
   ].join('\n') + '\n';
 }
 
+// make_result.py: after XBeach has run, writes result.json, which the "open" button reads back:
+// the scene, the bed as sent and as XBeach left it, and the wave height at the end. Python 3 with
+// nothing else installed. zb.dat is plain doubles, (nx+1) x (ny+1) a record, x fastest, no header
+// (see dev/record_xbeach.py for the convention).
+function xbMakeResultPy() {
+  return [
+    '#!/usr/bin/env python3',
+    '"""Writes result.json from this XBeach run, for the Coastal Sediment Interface: open it there',
+    'with the "open" button to see what XBeach did to the beach beside what the interface does.',
+    'Run it in this folder after XBeach:  python3 make_result.py"""',
+    'import json, os, re, struct, sys, time',
+    'os.chdir(os.path.dirname(os.path.abspath(__file__)))',
+    'def param(name, cast=float):',
+    '    m = re.search(r"^\\s*" + name + r"\\s*=\\s*([^\\s%]+)", open("params.txt").read(), re.M)',
+    '    return cast(m.group(1)) if m else None',
+    'nx, ny = param("nx", int), param("ny", int)',
+    'n = (nx + 1) * (ny + 1)',
+    'def records(name):',
+    '    if not os.path.exists(name): return 0, None',
+    '    size = os.path.getsize(name) // (8 * n)',
+    '    if size == 0: return 0, None',
+    '    with open(name, "rb") as f:',
+    '        f.seek((size - 1) * 8 * n)',
+    '        return size, struct.unpack("<%dd" % n, f.read(8 * n))',
+    'outs, zb = records("zb.dat")',
+    'if not zb: sys.exit("no zb.dat here: run XBeach first")',
+    'zb0 = [float(v) for v in open("bed.dep").read().split()]',
+    'if len(zb0) != n: sys.exit("bed.dep does not have (nx+1) x (ny+1) values")',
+    '_, H = records("H.dat")',
+    'r4 = lambda a: [round(v, 4) for v in a]',
+    'tstop, morfac = param("tstop"), param("morfac") or 1',
+    'res = {"kind": "xbeach-result", "v": 1, "tab": "coast", "solver": "XBeach",',
+    '       "made": time.strftime("%Y-%m-%dT%H:%M:%S"), "nx": nx, "ny": ny, "dx": param("dx"), "dy": param("dy"),',
+    '       "tstop": tstop, "morfac": morfac, "morphDays": tstop * morfac / 86400, "outputs": outs,',
+    '       "zb0": r4(zb0), "zb": r4(zb), "H": r4(H) if H else None,',
+    '       "scene": json.load(open("scene.json"))}',
+    'json.dump(res, open("result.json", "w"), separators=(",", ":"))',
+    'print("wrote result.json: %d outputs, the bed after %.2f days of beach change" % (outs, res["morphDays"]))',
+  ].join('\n') + '\n';
+}
+
 function xbRunBat() {
   return [
     '@echo off',
@@ -374,6 +415,7 @@ function xbeachCaseFiles(opts) {
     { name: 'README.md',   text: xbReadme(p, hours, morfac) },
     { name: 'run.sh',      text: xbRunSh() },
     { name: 'run.bat',     text: xbRunBat() },
+    { name: 'make_result.py', text: xbMakeResultPy() },
     { name: 'scene.json',  text: sceneFileText() },
   ]);
 }
@@ -397,14 +439,147 @@ function exportXBeach() {
                            XB_NX + 'x' + XB_NY + ' cells · run.sh or run.bat runs it, "open" reads it back';
 }
 
+// THE XBEACH RESULT
+// result.json from a run of the exported case (make_result.py writes it), opened with "open" or from
+// the desktop's Runs. The page has already opened the scene inside it (see RUN RESULTS in index.html).
+// Then the interface runs its own beach for the same morphological time XBeach did (tstop x morfac),
+// from the beach as drawn and under the same waves, the way dev/headless_harness.js scores it against
+// the recorded XBeach runs, and runs on from there. Three maps show the change of bed in each and the difference,
+// on XBeach's grid, and the sidebar gives the numbers README.md uses: the middle rows' profiles, clear
+// of the side boundaries, their correlation, the peak amplitude and the sand deposited.
+let xbResult = null;
+let xbResultShown = true;
+
+function xbCornerBed() {
+  const out = new Float32Array((XB_NX + 1) * (XB_NY + 1));
+  for (let j = 0; j <= XB_NY; j++) for (let i = 0; i <= XB_NX; i++) out[j * (XB_NX + 1) + i] = xbBedAt(i, j);
+  return out;
+}
+
+function xbMidProfile(dz, j0, j1) {
+  const p = new Float64Array(XB_NX + 1);
+  for (let i = 0; i <= XB_NX; i++) { let s = 0; for (let j = j0; j <= j1; j++) s += dz[j * (XB_NX + 1) + i]; p[i] = s / (j1 - j0 + 1); }
+  return p;
+}
+
+function xbCorrelation(a, b) {
+  const n = a.length; let ma = 0, mb = 0;
+  for (let k = 0; k < n; k++) { ma += a[k]; mb += b[k]; }
+  ma /= n; mb /= n;
+  let sab = 0, saa = 0, sbb = 0;
+  for (let k = 0; k < n; k++) { const x = a[k] - ma, y = b[k] - mb; sab += x * y; saa += x * x; sbb += y * y; }
+  return saa > 0 && sbb > 0 ? sab / Math.sqrt(saa * sbb) : NaN;
+}
+
+function xbOpenResult(res) {
+  if (res.kind !== 'xbeach-result') throw new Error('that is not an XBeach result');
+  if (res.nx !== XB_NX || res.ny !== XB_NY) throw new Error('its grid is ' + res.nx + ' x ' + res.ny + ' cells, this page writes ' + XB_NX + ' x ' + XB_NY);
+  const N = (XB_NX + 1) * (XB_NY + 1);
+  if (!res.zb || res.zb.length !== N || !res.zb0 || res.zb0.length !== N) throw new Error('its beds are not the size of its grid');
+  const dzX = new Float32Array(N);
+  for (let k = 0; k < N; k++) dzX[k] = res.zb[k] - res.zb0[k];
+
+  // The interface, from the beach as drawn, for the same beach change.
+  resetMorphology();
+  modelYears = 0;
+  buildSolidMask();
+  const before = xbCornerBed();
+  let startGap = 0;
+  for (let k = 0; k < N; k++) startGap += Math.abs(before[k] - res.zb0[k]);
+  startGap /= N;
+  const steps = 400, dt = res.morphDays * 86400 / steps;
+  for (let k = 0; k < steps; k++) {
+    if (typeof waveFieldStep === 'function') waveFieldStep(0.1);
+    if (typeof computeBarDistance === 'function') computeBarDistance();
+    morphologyStep(dt);
+  }
+  const after = xbCornerBed();
+  const dzM = new Float32Array(N);
+  for (let k = 0; k < N; k++) dzM[k] = after[k] - before[k];
+
+  const j0 = Math.round(0.3 * XB_NY), j1 = Math.round(0.7 * XB_NY), dx = res.dx || REACH_CROSSSHORE / XB_NX;
+  const pX = xbMidProfile(dzX, j0, j1), pM = xbMidProfile(dzM, j0, j1);
+  const amp = (p) => p.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  const dep = (p) => p.reduce((s, v) => s + Math.max(v, 0), 0) * dx;
+  const ero = (p) => -p.reduce((s, v) => s + Math.min(v, 0), 0) * dx;
+  const sorted = Array.from(dzX, Math.abs).sort((a, b) => a - b);
+  xbResult = {
+    res, dzX, dzM, startGap,
+    scale: Math.max(0.02, sorted[Math.floor(0.98 * (N - 1))]),
+    rows: [j0, j1],
+    stats: { r: xbCorrelation(pX, pM), rAll: xbCorrelation(dzX, dzM), ampRatio: amp(pX) > 0 ? amp(pM) / amp(pX) : NaN,
+             depX: dep(pX), depM: dep(pM), eroX: ero(pX), eroM: ero(pM) },
+    g: null,
+  };
+  xbResultShown = true;
+  xbShowResultNote();
+  return xbResult;
+}
+
+function xbShowResultNote() {
+  const el = document.getElementById('xb-result');
+  if (!el) return;
+  if (!xbResult) { el.style.display = 'none'; return; }
+  const r = xbResult, s = r.stats, f = (v, d) => (Number.isFinite(v) ? v.toFixed(d) : 'n/a');
+  el.style.display = '';
+  document.getElementById('xb-result-text').innerHTML =
+    'XBeach ran ' + (r.res.tstop / 3600).toFixed(1) + ' h of waves at morfac ' + r.res.morfac + ', ' + f(r.res.morphDays, 2) + ' days of beach change. ' +
+    'The interface ran the same from the beach as drawn. The maps hold both at the end of that time, and the page runs on from there.<br>' +
+    'middle rows ' + r.rows[0] + ' to ' + r.rows[1] + ': correlation ' + f(s.r, 2) + ', peak ' + f(s.ampRatio, 2) + ' of XBeach\'s, ' +
+    'deposit ' + f(s.depM, 1) + ' against ' + f(s.depX, 1) + ' m²/m, erosion ' + f(s.eroM, 1) + ' against ' + f(s.eroX, 1) + ' m²/m<br>' +
+    'all cells: correlation ' + f(s.rAll, 2) +
+    (r.startGap > 0.05 ? '<br><span style="color:#fc9">XBeach started from the beach as it was at export, ' + (100 * r.startGap).toFixed(0) + ' cm from the drawn one on average.</span>' : '');
+  document.getElementById('xb-result-hide').textContent = xbResultShown ? 'hide maps' : 'show maps';
+}
+
+// The three maps, top left: XBeach, the interface, and the interface less XBeach. Deposit blue,
+// erosion orange, on one scale (XBeach's 98th percentile of |change|).
+function xbResultColor(v, s) {
+  const t = Math.max(-1, Math.min(1, v / s)), a = Math.min(1, Math.abs(t) * 1.4);
+  return t >= 0 ? [40 + 30 * (1 - a), 120 + 60 * a, 255, 40 + 215 * a] : [255, 150 - 50 * a, 40, 40 + 215 * a];
+}
+
+function xbDrawResult() {
+  if (!xbResult || !xbResultShown) return;
+  const r = xbResult, W = XB_NX + 1, H = XB_NY + 1;
+  if (!r.g) {
+    r.g = [r.dzX, r.dzM, r.dzM.map((v, k) => v - r.dzX[k])].map(dz => {
+      const g = createGraphics(W, H);
+      g.pixelDensity(1);
+      g.loadPixels();
+      for (let k = 0; k < W * H; k++) { const c = xbResultColor(dz[k], r.scale); g.pixels.set(c, 4 * k); }
+      g.updatePixels();
+      return g;
+    });
+  }
+  const pw = Math.min(240, width / 4), ph = pw * height / width, pad = 14, y = 30;   // top left, clear of the key list and the guide
+  push();
+  noSmooth();
+  textFont('Courier New'); textSize(10); textAlign(LEFT, BOTTOM);
+  ['XBeach', 'interface', 'interface - XBeach'].forEach((label, k) => {
+    const x = pad + k * (pw + pad);
+    noStroke(); fill(8, 10, 18, 220); rect(x - 4, y - 18, pw + 8, ph + 40, 3);
+    image(r.g[k], x, y, pw, ph);
+    noFill(); stroke(140, 200, 255, 90); rect(x, y, pw, ph);
+    noStroke(); fill(200, 220, 255); text(label, x, y - 4);
+    if (k === 0) { const [a, b] = r.rows; stroke(255, 255, 255, 70); line(x, y + ph * a / XB_NY, x + pw, y + ph * a / XB_NY); line(x, y + ph * b / XB_NY, x + pw, y + ph * b / XB_NY); noStroke(); }
+  });
+  fill(160, 190, 230); textAlign(LEFT, TOP);
+  text('bed change, blue deposit, orange erosion, full color ±' + r.scale.toFixed(2) + ' m. Lines: the middle rows.', pad, y + ph + 4);
+  pop();
+}
+
 registerBackend({
   id: 'xbeach',
+  openResult(res) { xbOpenResult(res); },
+  frame() { xbDrawResult(); },
   title: 'Coastal Sediment Interface',
   // This site's step in the interface's guide (see THE GUIDE in index.html).
   guide: [
     { id: 'xbeach', target: () => [document.querySelector('#site-slot .sect-label'), document.getElementById('xb-status')], title: 'Export to XBeach', text:
       `<p><b>export case</b> writes this beach and these waves as a case for XBeach, a model coastal engineers widely use to test storms against beaches and dunes, and downloads it as a ZIP. Inside are the ground, the wave conditions, a README, scripts to run it on Mac, Linux or Windows, and scene.json, which is this scene.</p>
-       <p><b>run</b> is how many hours of storm to simulate. <b>morfac</b> speeds up the beach change, so a short run stands for a longer one. At 10, each hour of waves changes the beach as much as ten would. The line underneath says whether the case has been exported.</p>` },
+       <p><b>run</b> is how many hours of storm to simulate. <b>morfac</b> speeds up the beach change, so a short run stands for a longer one. At 10, each hour of waves changes the beach as much as ten would. The line underneath says whether the case has been exported.</p>
+       <p>Once the XBeach case has run, <b>python3 make_result.py</b> in the case folder writes result.json. Load that file with the <b>open</b> button and the beach comes back, and the interface runs it through the same storm. Three maps show the bed change in XBeach, the bed change in the interface, and the difference between them, and the numbers are in the sidebar. The <b>close</b> button puts them away.</p>` },
   ],
   mount(slot) {
     // The sidebar is a flex column with a gap; the slot is a plain block, so this keeps the
@@ -415,6 +590,11 @@ registerBackend({
 <div class="ctrl-row"><label>morfac <span class="val" id="xb-mf-val">10</span></label><input type="range" id="xb-mf" min="1" max="50" value="10" step="1"></div>
 <div class="export-row"><button id="export-xb" class="export-btn">⬇ export case</button><div class="export-info">XBeach · .zip</div></div>
 <div id="xb-status" style="font-size:9px;color:rgba(140,200,255,0.65);line-height:1.5;"></div>
+<div id="xb-result" style="display:none;font-size:9px;color:rgba(200,225,255,0.85);line-height:1.5;">
+<div class="sect-label">xbeach result</div>
+<div id="xb-result-text"></div>
+<div class="ctrl-row2" style="margin-top:4px;"><button id="xb-result-hide">hide maps</button><button id="xb-result-close">close</button></div>
+</div>
 ` + '</div>';
     document.getElementById('xb-dur').addEventListener('input', function(){
       xbHours = parseFloat(this.value);
@@ -425,5 +605,8 @@ registerBackend({
       document.getElementById('xb-mf-val').textContent = xbMorfac.toFixed(0);
     });
     document.getElementById('export-xb').addEventListener('click', function(){ exportXBeach(); });
+    document.getElementById('xb-result-hide').addEventListener('click', function(){ xbResultShown = !xbResultShown; xbShowResultNote(); });
+    document.getElementById('xb-result-close').addEventListener('click', function(){ xbResult = null; xbShowResultNote(); });
+    xbShowResultNote();
   },
 });

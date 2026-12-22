@@ -1,5 +1,5 @@
 // Checks run by dev/interface_harness.js (the shared interface harness) for this repo:
-// the vendored interface matches its lock, and the XBeach export backend is mounted.
+// the vendored interface matches its lock, the XBeach export backend is mounted, and a run's result comes back.
 // The coastal model's own checks are dev/headless_harness.js.
 const fs = require("fs");
 const path = require("path");
@@ -73,6 +73,33 @@ module.exports = function ({ app, check, ROOT }) {
     const none = app.run("xbeachCaseFiles")({ hours: 6, morfac: 10 });
     check(!none.some(f => f.name === "ne_layer.dep") || keep.some(o => (o.kind || "structure") === "structure"),
           "a scene with no structure exports no hard layer", none.map(f => f.name).join(", "));
+  }
+
+  // The result of a run comes back: make_result.py in the case reads what XBeach wrote, and the page
+  // sets it beside its own beach after the same morphological time.
+  {
+    const os = require("os"), cp = require("child_process");
+    const files = app.run("xbeachCaseFiles")({ hours: 6, morfac: 10 });
+    const get = (n) => (files.find(f => f.name === n) || {}).text;
+    const nx = app.run("XB_NX"), ny = app.run("XB_NY"), N = (nx + 1) * (ny + 1);
+    const bed = get("bed.dep").trim().split(/\s+/).map(Number);
+    let made = null, err = null;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xb-result-"));
+    try {
+      for (const f of files) fs.writeFileSync(path.join(dir, f.name), f.text);
+      const rec = (add) => { const b = Buffer.alloc(8 * N); for (let k = 0; k < N; k++) b.writeDoubleLE(bed[k] + add(k), 8 * k); return b; };
+      fs.writeFileSync(path.join(dir, "zb.dat"), Buffer.concat([rec(() => 0), rec((k) => (k % (nx + 1) === 60 ? 0.25 : 0))]));
+      fs.writeFileSync(path.join(dir, "H.dat"), Buffer.concat([rec((k) => -bed[k]), rec((k) => 1 - bed[k])]));
+      cp.execFileSync("python3", [path.join(dir, "make_result.py")], { stdio: "pipe" });
+      made = JSON.parse(fs.readFileSync(path.join(dir, "result.json"), "utf8"));
+    } catch (e) { err = String(e.stderr || e.message).slice(0, 200); }
+    fs.rmSync(dir, { recursive: true, force: true });
+    const dz = made ? made.zb.map((z, k) => z - made.zb0[k]) : [];
+    check(made && made.kind === "xbeach-result" && made.tab === "coast" && made.nx === nx && made.ny === ny && made.outputs === 2 && made.morphDays === 2.5
+          && Math.abs(dz[5 * (nx + 1) + 60] - 0.25) < 1e-6 && Math.abs(dz[5 * (nx + 1) + 59]) < 1e-6 && made.scene && made.scene.tab === "coast",
+          "an exported case writes result.json after its run: the bed as sent and as XBeach left it, with the scene",
+          err || (made && `${made.outputs} outputs, ${made.morphDays} days, change at column 60: ${dz[5 * (nx + 1) + 60].toFixed(4)} m`));
+
   }
 
   const m = app.run("model");

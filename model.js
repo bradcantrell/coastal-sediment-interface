@@ -392,7 +392,7 @@ function buildComponents() {
  * solved implicitly across the rows (the explicit step would need dx far shorter than a cell).
  * Land and structures absorb: their cells hold no energy, so behind a structure the march starts
  * from nothing and diffraction fills the lee in from its sides.
- * (Brad 2026-12-06, stage 3 of the wave drawing work. Until then each row marched on its own and
+ * (Stage 3 of the wave drawing work. Until then each row marched on its own and
  * skipped a structure's cells, so the waves came out behind it at full height: no shadow at all.)
  */
 const DIFFRACTION_KAPPA = 2.5;
@@ -1361,7 +1361,7 @@ function cercQ(Hb, alpha) {
 }
 
 
-// MATERIALS (Brad, 2026-12-11). An object is made of something, and that sets how fast the ground
+// MATERIALS. An object is made of something, and that sets how fast the ground
 // inside its outline changes. Rock or concrete does not move and holds the sand under it: it is
 // the structure the coast has always had, with a crest that stops the waves and the drift while
 // it stands above the water. Sand moves at the model's own rate. Soft fill or mud moves three
@@ -1469,7 +1469,7 @@ function matRateAt(x, y) {
   return g[gy * GW + gx];
 }
 
-// Structure heights (Brad, 2026-11-18: groynes work as the river's objects do). Every
+// Structure heights (groynes work as the river's objects do). Every
 // structure has a crest, metres above datum (ob.top, the slider beside a selected object;
 // obTop() gives STRUCT_TOP_M to one from before). With its crest above the water it is solid,
 // as every structure used to be: it stops the waves and the drift through its cells. With the
@@ -2043,7 +2043,7 @@ function waveCrestField() {
   return { phase: crestPhase, amp: crestAmp, brk: crestBreak, dxm, dym };
 }
 
-// The crests are drawn as lines (Brad 2026-12-03: the soft quarter-resolution bands did not read): each crest
+// The crests are drawn as lines (the soft quarter-resolution bands did not read): each crest
 // is a contour of the phase field at the current crest phase, traced by marching squares on the model grid
 // and stroked crisp at the screen's own resolution, a faint wide glow under a fine core, both brighter and
 // heavier where the waves are higher. Where the model says they break the crest turns white and rough, and
@@ -2137,7 +2137,7 @@ function drawWaveCrests() {
   return lit;
 }
 
-// The wave diagram (Brad 2026-12-03), a drawing laid over the crests, its own toggle: wave rays traced from
+// The wave diagram, a drawing laid over the crests, its own toggle: wave rays traced from
 // offshore along the model's wave direction until the wave breaks or meets land, the breaker line where each
 // row first breaks, the shoreline, the surf zone between them hatched, the height at a few points along the
 // middle ray, and one wavelength offshore drawn as a dimension. Everything is read from the wave field the
@@ -2297,7 +2297,7 @@ function coastUpdateToggles() {
 // the window's left edge, takes the place of the archetype beach as the bed the model starts from. Nothing
 // else changes: the waves shoal, break and bend over it, the drift runs along it, and the beach relaxes
 // from it toward the equilibrium profile hung from its own waterline, row by row, as it does from the
-// default bed (Brad 2026-12-11: the imported surface is acted on and moves to a normalised beach).
+// default bed (the imported surface is acted on and moves to a normalised beach).
 // coastTerrain: { z (metres on the model's own heights at the NX x NY flow cells, row 0 the window's north
 // edge, NaN where the model has no ground), cell (m), sea (the model's height of the datum, still water) }.
 // The reach is the window at its real size (REACH_CROSSSHORE, REACH_ALONGSHORE; one cell of ring round the

@@ -127,7 +127,7 @@ back, the interface runs its own beach from the drawing for the same morphologic
 morfac), under the same waves, as `dev/headless_harness.js` scores it, and `site.js` shows three maps
 of the bed change (XBeach, the interface, the difference) with the numbers used below: over the middle
 rows, the correlation of the two profiles, the interface's peak as a share of XBeach's, and the sand
-deposited and eroded. Checked 2026-12-21 with a storm run on vlio (Hs 3.4 m, Tp 12 s, surge 0.8 m,
+deposited and eroded. Checked 2026-12-21 with a storm run (Hs 3.4 m, Tp 12 s, surge 0.8 m,
 24 h at morfac 10, no structures): correlation 0.80, peak 0.72 of XBeach's, deposit 42 against
 74 m2/m. That XBeach run deposited more than the recorded storm reference (46 m2/m), so the build or
 the setup differs from the one the references came from. Not looked into yet.

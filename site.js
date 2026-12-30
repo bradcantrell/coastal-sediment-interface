@@ -289,7 +289,7 @@ function xbRunSh() {
   ].join('\n') + '\n';
 }
 
-// make_result.py: after XBeach has run, writes result.json, which the "open" button reads back:
+// make_result.py: after XBeach has run, writes result.json, which the "open scene" button reads back:
 // the scene, the bed as sent and as XBeach left it, and the wave height at the end. Python 3 with
 // nothing else installed. zb.dat is plain doubles, (nx+1) x (ny+1) a record, x fastest, no header
 // (see dev/record_xbeach.py for the convention).
@@ -297,7 +297,7 @@ function xbMakeResultPy() {
   return [
     '#!/usr/bin/env python3',
     '"""Writes result.json from this XBeach run, for the Coastal Sediment Interface: open it there',
-    'with the "open" button to see what XBeach did to the beach beside what the interface does.',
+    'with the "open scene" button to see what XBeach did to the beach beside what the interface does.',
     'Run it in this folder after XBeach:  python3 make_result.py"""',
     'import json, os, re, struct, sys, time',
     'os.chdir(os.path.dirname(os.path.abspath(__file__)))',
@@ -397,7 +397,7 @@ function xbReadme(p, hours, morfac) {
     '',
     '## Open the scene again',
     '',
-    'In the Coastal Sediment Interface, on the coast tab, press "open" and pick scene.json or',
+    'In the Coastal Sediment Interface, on the coast tab, press "open scene" and pick scene.json or',
     'the ZIP itself. The drawing and the settings come back; the run starts fresh.',
   ]).join('\n') + '\n';
 }
@@ -436,11 +436,11 @@ function exportXBeach() {
 
   const el = document.getElementById('xb-status');
   if (el) el.textContent = 'exported ' + (zip.length / 1024).toFixed(1) + ' KB · ' +
-                           XB_NX + 'x' + XB_NY + ' cells · run.sh or run.bat runs it, "open" reads it back';
+                           XB_NX + 'x' + XB_NY + ' cells · run.sh or run.bat runs it, "open scene" reads it back';
 }
 
 // THE XBEACH RESULT
-// result.json from a run of the exported case (make_result.py writes it), opened with "open" or from
+// result.json from a run of the exported case (make_result.py writes it), opened with "open scene" or from
 // the desktop's Runs. The page has already opened the scene inside it (see RUN RESULTS in index.html).
 // Then the interface runs its own beach for the same morphological time XBeach did (tstop x morfac),
 // from the beach as drawn and under the same waves, the way dev/headless_harness.js scores it against
@@ -586,7 +586,7 @@ registerBackend({
     { id: 'xbeach', target: () => [document.querySelector('#site-slot .sect-label'), document.getElementById('xb-status')], title: 'Export to XBeach', text:
       `<p><b>export case</b> writes this beach and these waves as a case for XBeach, a model coastal engineers widely use to test storms against beaches and dunes, and downloads it as a ZIP. Inside are the ground, the wave conditions, a README, scripts to run it on Mac, Linux or Windows, and scene.json, which is this scene.</p>
        <p><b>run</b> is how many hours of storm to simulate. <b>morfac</b> speeds up the beach change, so a short run stands for a longer one. At 10, each hour of waves changes the beach as much as ten would. The line underneath says whether the case has been exported.</p>
-       <p>Once the XBeach case has run, <b>python3 make_result.py</b> in the case folder writes result.json. Load that file with the <b>open</b> button and the beach comes back, and the interface runs it through the same storm. Three maps show the bed change in XBeach, the bed change in the interface, and the difference between them, and the numbers are in the sidebar. The <b>close</b> button puts them away.</p>` },
+       <p>Once the XBeach case has run, <b>python3 make_result.py</b> in the case folder writes result.json. Load that file with the <b>open scene</b> button and the beach comes back, and the interface runs it through the same storm. Three maps show the bed change in XBeach, the bed change in the interface, and the difference between them, and the numbers are in the sidebar. The <b>close</b> button puts them away.</p>` },
   ],
   mount(slot) {
     // The sidebar is a flex column with a gap; the slot is a plain block, so this keeps the

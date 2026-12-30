@@ -2492,6 +2492,7 @@ function surfApply() {
   setCoastTerrain({ z: surfCellGrid(U.fine), cell: U.win.length / NX, sea: U.level, name: U.name });
   U.structures = surfStructures();
   surfPlace(false); siteSyncControls();
+  undoReset();
   return true;
 }
 function siteRemove() {
@@ -2500,6 +2501,7 @@ function siteRemove() {
   U.mesh = null; U.win = null; U.shownWin = null; U.wires = null; U.bedSig = ''; U.fine = null; U.ov = null;
   if (coastTerrain) setCoastTerrain(null);
   siteSyncControls(); surfNote('');
+  undoReset();
 }
 function siteSeaChanged() {
   if (!coastTerrain) return;
@@ -2507,6 +2509,7 @@ function siteSeaChanged() {
   const d = surfUI.level - coastTerrain.sea;
   if (d) for (const ob of obstacles) if (ob.fromModel && ob.top != null) ob.top = Math.max(-3, Math.min(5, Math.round((ob.top - d) * 10) / 10));
   setCoastTerrain({ z: coastTerrain.z, cell: coastTerrain.cell, sea: surfUI.level, name: coastTerrain.name });
+  if (d) undoReset();          // the crests before were measured from another sea
 }
 function siteHud() {
   if (coastTerrain && typeof bedMode !== 'undefined' && bedMode) toggleBedMode();      // the drawn bed is put aside on a site
@@ -2550,7 +2553,7 @@ registerModel({
       `<p>This model is a beach seen from above. The sea is on the left and the land is on the right, with the dune at the far right edge. Waves come in from the left, break as the water gets shallow and run up the beach.</p>
        <p>Time here is model years, and the <b>year</b> line in the numbers counts them. One second on screen stands for days of model time, so you can watch a beach change over seasons and storms. Use it to ask what a groyne, a breakwater or a nourishment does to the shore over years.</p>` },
     { id: 'coast-nourish', after: 'draw', target: guideCanvas, title: 'Nourishment', text:
-      `<p>Press <b>4</b> to place a nourishment instead of a solid object. A nourishment is sand added to the beach, the way coastal managers rebuild a shore that is wearing away.</p>
+      `<p>The heap of sand in the bar, or <b>4</b>, places a nourishment instead of a solid object. Click on the site, or drag to give it its size. A nourishment is sand added to the beach, the way coastal managers rebuild a shore that is wearing away.</p>
        <p>The waves pass over it rather than around it. While it is in place it adds sand to the ground under it, about half a meter a model year. Watch where the waves take that sand afterwards.</p>` },
     { id: 'coast-waves', after: 'thumb', target: guideSection('reset-coastal', 'coastal-readout'), title: 'Waves and water', text:
       `<p>These are the conditions the beach faces. <b>preset</b> loads a set of them, a calm summer, a winter storm, the recovery after a storm, or SLR 2100, a calm summer with 0.9 meters of sea level rise. Moving any slider switches it back to custom.</p>
@@ -2779,6 +2782,8 @@ registerModel({
     },
   },
   help: '4 nourish',
+  tools: [{ type: 'nourish', title: 'nourishment, sand placed on the beach: click, or drag to size it (4)', label: 'nourishment',
+            icon: '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 15.5 C5.5 15.5 7 9.5 10 9.5 S14.5 15.5 17.5 15.5 Z"/><circle cx="7" cy="5" r="0.6"/><circle cx="10" cy="3.6" r="0.6"/><circle cx="13" cy="5" r="0.6"/><circle cx="10" cy="6.6" r="0.6"/></svg>' }],
   drawUnderlay: drawWaveCrests,
   drawOverlay() { if (surfUI.placing && surfUI.ov) { surfDrawPlacing(); return; } drawMaterialZones(); if (showDiagram) drawWaveDiagram(); },   // over the particles, so the trails do not hide it
   updateToggles: coastUpdateToggles,
@@ -2818,7 +2823,7 @@ registerModel({
   pointer(phase, x, y) { return surfUI.placing ? surfPointer(phase, x, y) : false; },
   key(k) {
     if (surfUI.placing && k === 'Enter') { surfApply(); return true; }
-    if (k === '4') { ghostType = 'nourish'; polyPoints = []; return true; }
+    if (k === '4') { setGhostType('nourish'); return true; }
     return false;
   },
   sceneReady() {

@@ -112,8 +112,7 @@ The fluvial Stam solver is **gone**. In its place, one analytic pass per frame:
   the drift's sign; and the gradient was divided by bed rows instead of flow rows (2.2x).
 - `applyNourishment()` — sand placed by `kind: 'nourish'` objects.
 
-**Not modelled:** diffraction and sheltering (a structure stops waves only in its own cells; the shoreward
-march carries the wave height past it, so there is no shadow behind it, measured 2026-11-15), infragravity, erosion of the
+**Not modelled:** infragravity waves, waves reflected off structures, erosion of the
 bed below the waterline by storm waves. Sea-level rise is basic: the target follows the water level.
 
 ## Fixes from the 2026-11-17 stress test, step 5

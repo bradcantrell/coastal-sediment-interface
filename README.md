@@ -49,8 +49,7 @@ See `PLAN.md` for the full design and the phase gates.
 | Bed change | dz/dt = −G·(1/(1−p))·(dQ/dy)/W_active, over the active profile from the depth of closure to the berm top; G = 0.0064 is the **longshore** slider, which slows CERC to the pace of the cross-shore model and the XBeach runs |
 | Time step | The bed takes steps of at most 1 model hour, so a storm cuts the same at any rate setting or frame rate |
 
-**Not modelled:** diffraction and sheltering (a structure stops waves only in its own cells; the shoreward
-march carries the wave height past it, so there is no shadow behind it, measured 2026-11-15), infragravity, erosion of
+**Not modelled:** infragravity waves, waves reflected off structures,
 and erosion of the bed below the waterline by storm waves. The cross-shore and longshore terms
 both conserve sand and are kept in separate bed layers. They are coupled through the shoreline:
 the profile the cross-shore step relaxes toward moves with the sand the drift has brought or
@@ -84,6 +83,11 @@ divergence. This is a one-line shoreline model:
   sin-shaped from the breaker line to the shoreline, and a structure stops the share in the
   cells it covers. A short groyne holds back part of the drift, one past the breakers nearly
   all of it, and once its fillet has moved the shore seaward of its tip, sand passes again.
+- **Shelter slows it.** Waves bend around the ends of a structure (Mase 2001), and behind it the
+  breaking waves are lower, so the drift leaves its sand there. A second term, from the GENESIS
+  shoreline model, adds the current that runs from high waves toward low ones. It fills the lee of a
+  breakwater even when the waves come straight in. Both changes take about 50 m of shore to take effect,
+  as a current does. Behind a detached structure the sand stays between it and the shore.
 - **A structure has a crest.** A slider beside a selected structure sets it, in metres above
   datum (0.5 by default). While the water stands below the crest the structure stops the waves
   and the drift through its cells. When the water is over it, from a storm surge or a low
@@ -97,11 +101,27 @@ breaker, and next to one the cross-shore and longshore layers grew against each 
 
 Checked against XBeach (`dev/xbeach-groyne-reference.json`, reported, not scored; 20 days, Hs
 2 m, waves 15° off normal, a groyne past the breakers and one halfway across the surf zone).
-Within 50 m updrift of the groyne the model's fillet is 81% of XBeach's for the long groyne and
-115% for the short one. Two things differ. XBeach builds sand in the sheltered water just
-downdrift of the groyne and erodes further on, where the model erodes right behind it, because
-its structures cast no wave shadow. And in XBeach the fillet runs the whole 200 m to the side of
+Within 50 m updrift of the groyne the model's fillet is 80% of XBeach's for the long groyne and
+105% for the short one. These were measured before the shelter term, which leaves the
+updrift side as it was. In XBeach the fillet runs the whole 200 m to the side of
 its domain, where its boundaries also act, while the model's fades over about 100 m.
+
+Shelter was checked on a longer XBeach shore, 800 m, so that its side boundaries stand clear
+(`dev/xbeach-lee-reference.json`, reported, not scored; 10 days). The strength of the current into
+the lee and the 50 m were fitted to the first three cases. The last two were kept out of the fit.
+
+| Case | Sand gained | Model, m³ | XBeach, m³ |
+|---|---|---|---|
+| Breakwater 120 m long, waves straight on | behind it | 3960 | 7620 |
+| The same, waves 15° off | behind it | 3830 | 3170 |
+| Long groyne, waves 15° off | within 50 m updrift | 1210 | 2530 |
+| Breakwater 70 m long, nearer the shore, lower waves, straight on (not in the fit) | behind it | 930 | 2770 |
+| The same, waves 20° off (not in the fit) | behind it | 880 | 1540 |
+
+The sand lands in the right place, and there is between a third and about the same amount of it as
+in XBeach. In slanting waves XBeach spreads its deposit 100 m and more past the end of the
+breakwater, and the model does not. The groyne holds half of XBeach's sand here, where the
+runs on the 400 m shore above, over 20 days, gave 80%.
 
 CERC is accurate to perhaps ±50% in absolute terms. The gates are therefore about behaviour
 — the zero at shore-normal, the peak at 45°, which side of a groyne gains sand — not about

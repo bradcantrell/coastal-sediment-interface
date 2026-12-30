@@ -964,3 +964,22 @@ grain size (33), Battjes-Janssen in full and refitted (34), optimise the frame t
 - **Frame time.** About 110 ms -> 55 ms on the test machine: `deanA` cached for the last grain
   size (it and the settling velocity were half the frame), the default bed cached by x (exact),
   and `applyField` reads the wavenumber the march solved. The tripwire is re-recorded at 55 ms.
+
+### Shelter and the drift (2026-12-29)
+
+Behind a breakwater the drift ran at the full rate, because the breaker height was read seaward of it.
+Now a shelter share is marched with the waves (`waveShelter`), it lowers the breaker height over the
+surf zone (`leeH`), and the second GENESIS term carries sand from high waves toward low ones
+(`LEE_CURRENT` 2, `LEE_LAG_M` 50, both fitted to three XBeach runs). Two more runs were kept out of the
+fit. The table is in the README and the runs in `dev/xbeach-lee-reference.json`.
+
+- An open beach is bit-identical to the model before (no structure in the water, all of it is skipped).
+- Groyne fillets, 60 days, 2 m waves at 20 degrees, tip at 0.3, 0.6, 0.9 and 1.3 of the surf zone: 1592,
+  5989, 9029 and 9390 m3, against 1588, 6030, 9074 and 9516 before.
+- Caught on the way: the second term read across a groyne's own row made every groyne hold about 9400
+  m3, whatever its length. The harness only asked that a longer one hold more, and passed it. It now
+  asks that a short one let sand past (17% and 61% of a full one, at 0.3 and 0.6).
+- Tried and dropped: a separate distance for the current to build up.
+- Left: with waves straight on the lee gathers a third to a half of XBeach's sand, a groyne on the 800 m
+  shore half, and in slanting waves XBeach's deposit runs 100 m past the breakwater and the model's stops.
+- Units: the XBeach result's deposit and erosion are m3 per metre of shore (they were labelled m2/m).

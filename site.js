@@ -485,13 +485,20 @@ function xbOpenResult(res) {
   buildSolidMask();
   const before = xbCornerBed();
   let startGap = 0;
-  for (let k = 0; k < N; k++) startGap += Math.abs(before[k] - res.zb0[k]);
-  startGap /= N;
-  const steps = 400, dt = res.morphDays * 86400 / steps;
+  let ground = 0;                                  // a structure's cells are raised to its crest in the case: not counted
+  for (let j = 0; j <= XB_NY; j++) for (let i = 0; i <= XB_NX; i++) {
+    if (Number.isFinite(xbCrestAt(i, j))) continue;
+    startGap += Math.abs(before[j * (XB_NX + 1) + i] - res.zb0[j * (XB_NX + 1) + i]); ground++;
+  }
+  startGap /= Math.max(ground, 1);
+  const steps = 400, dt = res.morphDays * 86400 / steps, drift = solid.some(c => c);
   for (let k = 0; k < steps; k++) {
     if (typeof waveFieldStep === 'function') waveFieldStep(0.1);
     if (typeof computeBarDistance === 'function') computeBarDistance();
     morphologyStep(dt);
+    // A structure makes the drift uneven, which moves sand along the shore, in XBeach as well. (On an open
+    // beach the drift brings each row what it takes away, and the score is run without it.)
+    if (drift) { computeLongshore(); applyLongshore(dt); }
   }
   const after = xbCornerBed();
   const dzM = new Float32Array(N);
@@ -526,7 +533,7 @@ function xbShowResultNote() {
     'XBeach ran ' + (r.res.tstop / 3600).toFixed(1) + ' h of waves at morfac ' + r.res.morfac + ', ' + f(r.res.morphDays, 2) + ' days of beach change. ' +
     'The interface ran the same from the beach as drawn. The maps hold both at the end of that time, and the page runs on from there.<br>' +
     'middle rows ' + r.rows[0] + ' to ' + r.rows[1] + ': correlation ' + f(s.r, 2) + ', peak ' + f(s.ampRatio, 2) + ' of XBeach\'s, ' +
-    'deposit ' + f(s.depM, 1) + ' against ' + f(s.depX, 1) + ' m²/m, erosion ' + f(s.eroM, 1) + ' against ' + f(s.eroX, 1) + ' m²/m<br>' +
+    'deposit ' + f(s.depM, 1) + ' against ' + f(s.depX, 1) + ' m³/m, erosion ' + f(s.eroM, 1) + ' against ' + f(s.eroX, 1) + ' m³/m<br>' +
     'all cells: correlation ' + f(s.rAll, 2) +
     (r.startGap > 0.05 ? '<br><span style="color:#fc9">XBeach started from the beach as it was at export, ' + (100 * r.startGap).toFixed(0) + ' cm from the drawn one on average.</span>' : '');
   document.getElementById('xb-result-hide').textContent = xbResultShown ? 'hide maps' : 'show maps';

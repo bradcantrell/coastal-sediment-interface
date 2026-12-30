@@ -733,6 +733,11 @@ calmCond(); app.waveFieldStep();
 console.log("\n=== longshore ===");
 const setDir = (d) => { st.cond.dirDeg = d; app.waveFieldStep(); app.computeLongshore(); };
 
+// These gates are about an open beach. The objects the page starts with stand in the water and cast
+// a wave shadow, which draws a current of its own whatever the waves' angle, so they are put aside.
+const startObjects = app.obstacles.splice(0);
+app.buildSolid();
+
 // --- Gate C: transport zero at shore-normal, peaking near 45 degrees
 setDir(0);
 const qNormal = app.getState().qPeak;
@@ -816,8 +821,9 @@ for (let k = 0; k < 10; k++) { app.computeLongshore(); app.applyLongshore(3600);
   check(dnMean < -0.0005, "groyne erodes downdrift", `${dnMean.toFixed(4)} m`);
 }
 
-// remove the test groyne so nothing downstream sees it
+// remove the test groyne so nothing downstream sees it, and put the page's own objects back
 app.obstacles.pop();
+app.obstacles.push(...startObjects);
 app.buildSolid();
 app.resetMorph();
 
@@ -860,6 +866,9 @@ app.resetMorph();
   // the square of its length, so a third of the reach holds a few percent of a full one.
   check(rising && vols[0] > 10 * Math.max(open, 1), "a groyne traps more the further it reaches, and a short one traps some",
         vols.map(v => v.toFixed(0)).join(" < ") + ` m3, open beach ${open.toFixed(0)}`);
+  // Rising alone passed when every groyne held nearly the same (9352 < 9445 < 9468 < 9472 m3, 2026-12-29).
+  check(vols[0] < 0.4 * vols[3] && vols[1] < 0.85 * vols[3], "a short groyne lets sand past it",
+        `0.3 of the surf zone holds ${(100 * vols[0] / vols[3]).toFixed(0)}% of what a full one does, 0.6 holds ${(100 * vols[1] / vols[3]).toFixed(0)}%`);
   check(vols[3] - vols[2] < 2 * (vols[2] - vols[1]) + 0.05 * vols[3], "trapping grows smoothly past the breakers, with no switch",
         `0.6 -> 0.9: +${(vols[2] - vols[1]).toFixed(0)}, 0.9 -> 1.3: +${(vols[3] - vols[2]).toFixed(0)} m3`);
 
@@ -898,6 +907,33 @@ app.resetMorph();
     check(up.pass === 0 && up.solid > 0 && low.solid === 0 && low.pass > 0.05 && low.pass < 0.95 && buried.pass === 1 && surge.solid === 0 && surge.pass > 0 && surge.pass < 1,
       "a groyne's crest sets what it stops: all of it out of the water, part of it under, none buried",
       `drift passing its row: crest +0.5 m ${up.pass.toFixed(3)} (${up.solid} solid cells), -0.6 m ${low.pass.toFixed(3)} (${low.solid}), buried ${buried.pass.toFixed(3)}; a 1 m surge over +0.5 m ${surge.pass.toFixed(3)} (${surge.solid})`);
+  }
+
+  // A wave shadow. Behind a detached breakwater the waves that break are low, so the drift slows and
+  // leaves its sand there, and a current runs into the calm from both sides even under waves that come
+  // straight in. Checked against XBeach in dev/xbeach-lee-reference.json (reported in README.md).
+  {
+    const bw = (dir, x0, y0, y1, days) => {
+      setup(null);
+      app.run(`Object.assign(conditions, { Hs: 2, Tp: 9, dirDeg: ${dir}, spreadDeg: 10, waterLevel: 0.3 });
+        ${x0 === null ? "" : `obstacles.push({ type: 'rect', kind: 'structure', x: (${x0} + 7) * width / 600, y: ${(y0 + y1) / 2} * height / 400, w: 14 * width / 600, h: ${y1 - y0} * height / 400, rotation: 0, top: 3, clips: [{ start: 0, dur: 1e6 }] });`}
+        solidMaskDirty = true`);
+      return app.run(`(() => { waveFieldStep(); computeLongshore(); const q0 = Array.from(qFace), on = shelterOn;
+        for (let k = 0; k < ${days} * 4; k++) { waveFieldStep(); computeBarDistance(); advanceBed(21600); }
+        const dx = REACH_CROSSSHORE / GW, rows = [];
+        for (let gy = 0; gy < GH; gy++) { let v = 0; for (let gx = 0; gx < GW; gx++) v += longGrid[gy * GW + gx]; rows.push(v * M_PER_BED_UNIT * dx); }
+        return { q0, on, rows }; })()`);
+    };
+    const at = (r, a, b) => { const n = r.length, s = r.slice(Math.round(a / 400 * n), Math.round(b / 400 * n)); return s.reduce((x, y) => x + y, 0) / s.length; };
+    const open = bw(-15, null, 0, 0, 1), slant = bw(-15, 308, 140, 260, 1), straight = bw(0, 308, 140, 260, 10);
+    const mid = at(straight.rows, 180, 220), side = at(straight.rows, 60, 120), side2 = at(straight.rows, 280, 340), edge = at(straight.rows, 140, 160);
+    check(!open.on && slant.on, "shelter is worked out only where a structure stands in the water", `open beach ${open.on}, breakwater ${slant.on}`);
+    // The drift runs toward y = 0 here. It carries on some way into the calm before it slows.
+    const qe = Math.abs(open.q0[45]), low = Math.min(...slant.q0.slice(27, 60).map(Math.abs));
+    check(low < 0.5 * qe && qe > 0, "the drift slows behind a breakwater", `down to ${low.toFixed(4)} m3/s in its lee, ${qe.toFixed(4)} on the open beach`);
+    check(mid > 10 && side < 0 && side2 < 0 && mid > edge, "sand gathers behind a breakwater under waves that come straight in, most in the middle",
+      `${mid.toFixed(1)} m3/m in the middle, ${edge.toFixed(1)} at its end, ${side.toFixed(1)} and ${side2.toFixed(1)} beside it after 10 days (XBeach about 105, 14, -24 and -23)`);
+    check(Math.abs(mid) > 0 && Math.abs(side / side2 - 1) < 0.25, "and as much from one side as from the other", `${(side / side2).toFixed(2)}`);
   }
 
   setup(null);

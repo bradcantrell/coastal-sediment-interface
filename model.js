@@ -137,7 +137,7 @@ function longZ(x, y) {
 //   breaking dissipation after Battjes & Janssen (1978)
 //   runup after Stockdon et al. (2006)
 //
-// Diffraction is NOT modelled: a structure casts a hard shadow, not a spreading one.
+//   diffraction around structures after Mase (2001), and the shelter it leaves (waveShelter)
 // Infragravity is excluded by design (PLAN.md, scope boundary).
 
 const GRAV = 9.81;
@@ -397,6 +397,13 @@ function buildComponents() {
  */
 const DIFFRACTION_KAPPA = 2.5;
 let diffractionOn = true;
+// The shelter share: how much of the wave energy arriving at a cell got past the structures, 1 on an
+// open beach and 0 against the back of a wall. It is carried and spread with the energy, by the same
+// steps, but breaking takes nothing off it, so it tells shelter apart from breaking. The drift needs
+// that (computeLongshore). Worked out only while a structure stands in the water, so an open beach is
+// untouched. Dry land sends nothing and takes nothing, and the side of a wall takes nothing either: the
+// water beside a groyne, on the side the waves come from, is not in its shadow.
+let waveShelter = null, shelterOn = false;
 function transformComponent(ci, comp) {
   const T = comp.Tp, w = 2 * Math.PI / T;
   const out = waveHComp[ci];
@@ -415,6 +422,7 @@ function transformComponent(ci, comp) {
   const Hp = new Float64Array(R), thp = new Float64Array(R), kp = new Float64Array(R), Cgp = new Float64Array(R);
   const E = new Float64Array(R), wet = new Uint8Array(R), hh = new Float64Array(R), kk = new Float64Array(R), th = new Float64Array(R), Cgc = new Float64Array(R);
   const a = new Float64Array(R), b = new Float64Array(R), c = new Float64Array(R), d = new Float64Array(R);
+  const S = shelterOn ? new Float64Array(R).fill(1) : null;
   for (let j = 1; j <= NY; j++) {
     const h0 = Math.max(depthAt(1, j), 0.05);
     kp[j] = wavenumberK(T, h0); Cgp[j] = groupVelocity(T, h0); thp[j] = Math.asin(sin0); Hp[j] = comp.Hs;
@@ -474,6 +482,30 @@ function transformComponent(ci, comp) {
       for (let j = 2; j <= NY; j++) { const m = a[j] / b[j - 1]; b[j] -= m * c[j - 1]; d[j] -= m * d[j - 1]; }
       E[NY] = d[NY] / b[NY];
       for (let j = NY - 1; j >= 1; j--) E[j] = (d[j] - c[j] * E[j + 1]) / b[j];
+    }
+    if (S) {
+      // the shelter share, by steps 2 and 3
+      for (let j = 1; j <= NY; j++) if (!wet[j]) S[j] = 0;
+      if (diffractionOn) {
+        d.set(S);
+        for (let j = 1; j <= NY; j++) {
+          if (!wet[j]) continue;
+          const s = Math.tan(th[j]) * dxm / dym, up = s >= 0 ? j - 1 : j + 1, sa = Math.min(Math.abs(s), 1);
+          const Su = up >= 1 && up <= NY && (wet[up] || solid[IX(i, up)]) ? d[up] : d[j];
+          S[j] = d[j] + sa * (Su - d[j]);
+        }
+        for (let j = 1; j <= NY; j++) {
+          a[j] = 0; b[j] = 1; c[j] = 0; d[j] = S[j];
+          if (!wet[j]) continue;
+          const r = DIFFRACTION_KAPPA * Math.cos(th[j]) * dxm / (4 * kk[j] * dym * dym);
+          if (j > 1 && wet[j - 1])  { a[j] = -r; b[j] += r; }
+          if (j < NY && wet[j + 1]) { c[j] = -r; b[j] += r; }
+        }
+        for (let j = 2; j <= NY; j++) { const m = a[j] / b[j - 1]; b[j] -= m * c[j - 1]; d[j] -= m * d[j - 1]; }
+        S[NY] = d[NY] / b[NY];
+        for (let j = NY - 1; j >= 1; j--) S[j] = (d[j] - c[j] * S[j + 1]) / b[j];
+      }
+      for (let j = 1; j <= NY; j++) if (wet[j]) waveShelter[IX(i, j)] += comp.weight * S[j];
     }
     // 4. write the column, cap at the breaker height, carry the state
     for (let j = 1; j <= NY; j++) {
@@ -586,6 +618,10 @@ function waveFieldStep() {
   waveDirS.fill(0); waveDirC.fill(0);
 
   depthGridFill(); _depthOn = true;
+  shelterOn = false;
+  for (let c = 0; c < SIZE && !shelterOn; c++) if (solid[c] && _depthGrid[c] > 0.05) shelterOn = true;
+  if (!waveShelter || waveShelter.length !== SIZE) waveShelter = new Float32Array(SIZE);
+  waveShelter.fill(0);                                    // the component weights sum to 1
   try {
     for (let c = 0; c < waveComponents.length; c++) transformComponent(c, waveComponents[c]);
     combineComponents();
@@ -1504,6 +1540,10 @@ function structBlock(i, j) {
 // and the share of the drift a structure lets past. The drift itself is longshoreQ().
 let HbAt = new Float64Array(NY + 2), alphaAt = new Float64Array(NY + 2);
 let passShare = new Float64Array(NY + 2), hasBreak = new Uint8Array(NY + 2);
+// The breaker height the row would have with no structure near, and the share of it that is left:
+// HbAt = HbOpen * leeH. Their difference from row to row is what drives sand into a wave shadow.
+let HbOpen = new Float64Array(NY + 2), leeH = new Float64Array(NY + 2).fill(1);
+let surfSlope = 0.02;                          // the mean bed slope of the surf zone, breaker line to shore
 let shoreShift = new Float64Array(NY + 2);     // m, seaward, from the longshore layer
 
 /**
@@ -1517,6 +1557,12 @@ let shoreShift = new Float64Array(NY + 2);     // m, seaward, from the longshore
  * groyne holds back part of the drift, one reaching the breakers nearly all of it. (It used
  * to block all or nothing, switching at the outer breaker. 2026-11-17 stress test.)
  *
+ * Shelter. Behind a detached breakwater, or beside a groyne, the waves that break are lower than
+ * the ones seaward of the structure. The breaker height is cut by the shelter share (waveShelter)
+ * over the row's surf zone, so the drift slows where the water is calm and leaves its sand there.
+ * (It read the highest wave seaward of the breaker line, which behind a breakwater is the wave
+ * outside it: the lee was calm and the drift ran through it at the full rate. 2026-12-29.)
+ *
  * The shoreline (longshoreQ). The breaking angle is measured against the local shoreline
  * (one-line theory): where a fillet turns the shore to face the waves the drift falls, so a
  * groyne's fillet levels off and downdrift erosion spreads instead of digging in. Without it
@@ -1524,18 +1570,24 @@ let shoreShift = new Float64Array(NY + 2);     // m, seaward, from the longshore
  */
 function computeLongshore() {
   coastStructures();
+  let slopeSum = 0, slopeN = 0;
   for (let j = 1; j <= NY; j++) {
     // The breaker height is the highest the wave stands before it breaks, at or seaward of the
     // first breaking cell, with its angle there. (It was the height in that cell, but breaking
     // takes height off before the mask turns on: with Battjes-Janssen's full dissipation a
     // 3.4 m storm wave was down to 2.1 m by then.)
-    let iBreak = -1, iShore = -1, hPeak = 0, aPeak = 0;
+    let iBreak = -1, iShore = -1, hPeak = 0, aPeak = 0, iWall = -1;
+    leeH[j] = 1;
     for (let i = 1; i <= NX; i++) {
       const idx = IX(i, j);
+      if (shelterOn && solid[idx]) iWall = i;
       if (iBreak < 0 && waveH[idx] > hPeak) { hPeak = waveH[idx]; aPeak = waveAngle[idx]; }
       if (iBreak < 0 && waveBreaking[idx]) { iBreak = i; HbAt[j] = hPeak; alphaAt[j] = aPeak; }
       if (depthAt(i, j) <= 0.05) { iShore = i; break; }
     }
+    // Water behind a detached structure too calm to break anywhere: the row still has a surf zone,
+    // with next to nothing in it. (A groyne reaches the shore and leaves no water behind it.)
+    if (iBreak < 0 && iWall > 0 && iShore > iWall + 1) { iBreak = iWall + 1; HbAt[j] = hPeak; alphaAt[j] = aPeak; }
     hasBreak[j] = iBreak > 0 ? 1 : 0;
     // No breaking in a row a structure crosses: it covers the whole surf zone, and passes what
     // its lowest point lets over (nothing, for one standing out of the water).
@@ -1543,16 +1595,26 @@ function computeLongshore() {
     if (iBreak < 0) for (let i = 1; i <= NX && block < 1; i++) block = Math.max(block, structBlock(i, j));
     passShare[j] = 1 - block;
     if (iBreak > 0 && iShore > iBreak) {
-      let all = 0, open = 0;
+      let all = 0, open = 0, lit = 0;
       const n = iShore - iBreak;
       for (let i = iBreak; i < iShore; i++) {
         const w = Math.sin(Math.PI * (i - iBreak + 0.5) / n);
         all += w;
-        open += w * (1 - structBlock(i, j));
+        const o = w * (1 - structBlock(i, j));
+        open += o;
+        if (shelterOn) lit += o * Math.pow(Math.min(1, waveShelter[IX(i, j)]), 1.25);     // CERC goes as H^2.5, the share is of H^2
       }
       passShare[j] = all > 0 ? open / all : 1;
+      if (shelterOn && open > 0) leeH[j] = Math.pow(lit / open, 0.4);
+    }
+    HbOpen[j] = HbAt[j];
+    if (leeH[j] < 1) HbAt[j] *= leeH[j];
+    if (iBreak > 0 && iShore > iBreak && leeH[j] > 0.9) {
+      slopeSum += Math.max(depthAt(iBreak, j), 0) / ((iShore - iBreak) * cellW * (REACH_CROSSSHORE / Math.max(width, 1)));
+      slopeN++;
     }
   }
+  if (slopeN) surfSlope = Math.max(slopeSum / slopeN, 0.005);
   longshoreBase();
   longshoreShift();
   longshoreQ(qLong);
@@ -1593,7 +1655,26 @@ function longshoreShift() {
 // changed sign.)
 let qFace = new Float64Array(NY + 1);
 const qBase = new Float64Array(NY + 1), qAmpF = new Float64Array(NY + 1), cos2F = new Float64Array(NY + 1), passF = new Float64Array(NY + 1);
+// Both numbers are fitted to three XBeach runs of ten days (dev/xbeach-lee-reference.json): the strength
+// r of the current into a wave shadow against the drift's own, and the distance.
+const LEE_CURRENT = 2;
+// A current does not stop at the edge of a shadow or start at the far side of a groyne. It takes a
+// distance to slow down and to build up, about depth / (2 x bed friction), and carries sand meanwhile.
+const LEE_LAG_M = 50;
+const _lagA = new Float64Array(NY + 1), _lagB = new Float64Array(NY + 1);
+// The drift on the faces with that distance in it: what runs toward larger y is carried that way, what
+// runs the other way the other. A face a structure blocks (passF < 1) takes its own value and starts it
+// again. An even drift comes out as it went in.
+function longshoreLag(q, signed) {
+  const k = 1 - Math.exp(-cellH * (REACH_ALONGSHORE / Math.max(height, 1)) / LEE_LAG_M);
+  const up = signed ? (v) => Math.max(v, 0) : (v) => 0.5 * v, dn = signed ? (v) => Math.min(v, 0) : up;
+  _lagA[0] = up(q[0]); _lagB[NY] = dn(q[NY]);
+  for (let f = 1; f <= NY; f++) _lagA[f] = passF[f] < 1 ? up(q[f]) : _lagA[f - 1] + k * (up(q[f]) - _lagA[f - 1]);
+  for (let f = NY - 1; f >= 0; f--) _lagB[f] = passF[f] < 1 ? dn(q[f]) : _lagB[f + 1] + k * (dn(q[f]) - _lagB[f + 1]);
+  for (let f = 0; f <= NY; f++) if (passF[f] === 1) q[f] = _lagA[f] + _lagB[f];
+}
 function longshoreBase() {
+  const dyFlow = cellH * (REACH_ALONGSHORE / Math.max(height, 1));
   // Per row what the waves alone would carry, NaN where nothing breaks.
   const raw = new Float64Array(NY + 2), amp = new Float64Array(NY + 2), c2 = new Float64Array(NY + 2);
   for (let j = 1; j <= NY; j++) {
@@ -1611,10 +1692,33 @@ function longshoreBase() {
   for (let f = 0; f <= NY; f++) {
     const pass = Math.min(f >= 1 ? passShare[f] : 1, f < NY ? passShare[f + 1] : 1);
     passF[f] = pass;
-    qBase[f] = mean(raw[f], raw[f + 1]) * pass;
-    qAmpF[f] = mean(amp[f], amp[f + 1]) * pass;
+    // What rounds a structure's tip is driven by the waves at the tip, on both faces of its row. (With the
+    // shaded row beyond it in the mean, less left the row than came in, and a short groyne's own row
+    // filled until most of the drift went past.)
+    let a = f, b = f + 1;
+    if (shelterOn && pass < 1 && f >= 1 && f < NY && passShare[f] !== passShare[f + 1]) {
+      const own = passShare[f] < passShare[f + 1] ? f : f + 1;
+      if (hasBreak[own]) a = b = own;
+    }
+    qBase[f] = mean(raw[a], raw[b]) * pass;
+    qAmpF[f] = mean(amp[a], amp[b]) * pass;
     cos2F[f] = mean(c2[f], c2[f + 1]);
+    // Toward the calm. Where the breaking waves are lower along the shore the water stands lower too,
+    // and a current runs from the high waves to the low ones, whatever their angle (the second term of
+    // the GENESIS shoreline model, after Ozasa and Brampton):
+    //   Q = - A * (2 r / tan(beta)) * cos(alpha) * dHb/dy,  A the drift at 45 degrees.
+    // Not across a structure that blocks part of the face: the step from a groyne's lit row to the
+    // shaded one beside it is not a slope in the water along the shore. (Read as one, it dug a short
+    // groyne's far side out until the groyne held everything, whatever its length.)
+    // Only the drop a structure makes counts here. Without this, waves arriving straight on would
+    // leave no sand behind a breakwater at all.
+    if (shelterOn && pass === 1 && f >= 1 && f < NY && hasBreak[f] && hasBreak[f + 1] && leeH[f] !== leeH[f + 1]) {
+      const dH = 0.5 * (HbOpen[f] + HbOpen[f + 1]) * (leeH[f + 1] - leeH[f]) / dyFlow;
+      const ca = Math.cos(0.5 * (alphaAt[f] + alphaAt[f + 1]));
+      qBase[f] -= qAmpF[f] * (2 * LEE_CURRENT / surfSlope) * ca * dH;
+    }
   }
+  if (shelterOn) { longshoreLag(qBase, true); longshoreLag(qAmpF, false); }
 }
 function longshoreQ(out) {
   const dyFlow = cellH * (REACH_ALONGSHORE / Math.max(height, 1));
@@ -1657,13 +1761,18 @@ function applyLongshore(dtModel) {
   const R = coastMaterials();
   coastBaseCells();
   const band0 = new Int32Array(GH).fill(-1), band1 = new Int32Array(GH).fill(-1);
+  const wall = new Int32Array(GH).fill(-1);
   for (let gy = 0; gy < GH; gy++) {
-    const y = (gy + 0.5) * DEPO_CELL;
+    const y = (gy + 0.5) * DEPO_CELL, jr = Math.max(1, Math.min(NY, Math.round(y / cellH)));
     for (let gx = 0; gx < GW; gx++) {
       const z = bedCellZ(gy * GW + gx, (gx + 0.5) * DEPO_CELL, y) * M_PER_BED_UNIT;
       if (band0[gy] < 0 && conditions.waterLevel - z <= hClose) band0[gy] = gx;
       if (band0[gy] >= 0 && z >= top) { band1[gy] = gx - 1; break; }
+      // Behind a detached structure the sand the drift brings stays behind it: the band starts again
+      // at the structure's back. (One that reaches the shore, a groyne, has no ground behind it.)
+      if (shelterOn && band0[gy] >= 0 && z < conditions.waterLevel && solid[IX(Math.min(NX + 1, Math.round((gx + 0.5) * DEPO_CELL / cellW)), jr)]) wall[gy] = gx;
     }
+    if (wall[gy] >= 0 && wall[gy] + 2 <= band1[gy] && bedCellZ(gy * GW + wall[gy] + 2, (wall[gy] + 2.5) * DEPO_CELL, y) * M_PER_BED_UNIT < conditions.waterLevel) band0[gy] = wall[gy] + 1;
   }
 
   let qAmp = 0;
@@ -2428,7 +2537,7 @@ registerModel({
     { id: 'coast-objects', after: 'draw', target: guideCanvas, title: 'What an object does', text:
       `<p>Then watch. On a beach an object changes how the waves carry sand along the shore. A groyne, a low wall built out into the water, holds back the sand coming from the side the waves arrive from. The beach builds up on that side and wears away on the other. The farther it reaches out across the breaking waves, the more it holds, until the sand piled against it reaches the tip of the groyne and starts to pass around it again.</p>
        <p>A groyne has a height slider too, beside it when it is selected. It sets the crest, measured from datum, the model's mean sea level. While the water stands below the crest the groyne casts a shadow in the waves and holds back the sand moving along the shore. A low crest or a storm surge puts it under the water, and then the waves pass over it and some of the sand gets across.</p>
-       <p>The waves here do not bend around the object or calm down behind it, so there is no sheltered patch in its lee.</p>` },
+       <p>A breakwater, a wall that stands in the water parallel to the shore, leaves a patch of calm behind it, and some of the waves bend in around its ends. Sand drifts into the calm and settles there, so the beach grows out toward the breakwater and wears back a little on either side. The longer the wall, the more sand it gathers.</p>` },
     { id: 'coast-material', after: 'draw', target: '#ob-material', title: 'What an object is made of', text:
       `<p>Every object is made of something, and <b>made of</b> sets it for the object you have selected. <b>rock or concrete</b> is the groyne or the breakwater you have already met. It does not move, it holds the ground under it, and while its crest stands above the water it stops the waves, and it stops sand from moving past it along the shore.</p>
        <p><b>sand</b> and <b>soft fill or mud</b> are patches of ground rather than walls. The waves pass over them and they have no crest. Sand moves at the same pace as the beach around it. Soft ground moves about three times as fast, so a soft patch is the first part of the shore to be reshaped. Both are drawn filled, sand in pale yellow and soft ground in brown.</p>
@@ -2450,7 +2559,7 @@ registerModel({
        <p>The blue lines read the result. How high the waves are where they break and how deep the water is there, how far up the beach they run (<b>runup R2</b>), and <b>ξ</b>, which says how they break, spilling gently on a flat beach or plunging and surging on a steep one.</p>` },
     { id: 'coast-morph', after: 'coast-waves', target: guideSection('reset-morph', 'morph-readout'), title: 'How the beach changes', text:
       `<p>This section is the beach changing shape over time. <b>model rate</b> is how many days of model time pass each second, so you can watch years go by in a minute. <b>dune</b> is how much sand the wind adds to the dune each year. <b>longshore</b> is how strongly the waves carry sand along the shore rather than up and down it.</p>
-       <p>The orange lines read the change. The most <b>erosion</b> and <b>accretion</b> so far, how stormy the waves are, where they break, and how much sand is moving along the shore.</p>
+       <p>The orange lines read the change. The first <b>erosion</b> and <b>accretion</b> are for the latest moment only, so they can read zero on a beach a storm has already cut. After them come how stormy the waves are, where they break, and how much sand is moving along the shore. The last line is the ground that sand moving along the shore has built up and worn away since the start.</p>
        <p><b>clear</b> wipes the change and starts the beach again. <b>conv</b> is a check on the model itself. It runs the same stretch of time in smaller steps and reports how much the answer moves. A small number means the size of the step is not what is driving the answer.</p>` },
     { id: 'coast-physics', after: 'coast-morph', target: guideSection('reset-physics', 'erosion-prob'), title: 'Grains', text:
       `<p>These four set how the moving grains you see behave. <b>settle thresh</b> is the speed below which a grain can settle, and <b>settle prob</b> is how likely it is to settle each moment once it is that slow. <b>erode thresh</b> and <b>erode prob</b> are the same for lifting a deposit back up. <b>reset</b> puts them back.</p>` },

@@ -2813,6 +2813,9 @@ registerModel({
     note: (t) => t > conditions.waterLevel ? 'Above the water now. It holds back the waves and the sand along the shore.'
       : `The water stands at ${conditions.waterLevel.toFixed(1)} m now, over the crest. Waves pass over it and part of the sand gets across.`,
   },
+  // A row of copies runs along the shore, and its spacing is told in metres.
+  rowDirection: 90,
+  metresPerPx() { return { x: REACH_CROSSSHORE / Math.max(width, 1), y: REACH_ALONGSHORE / Math.max(height, 1) }; },
   makeObstacle(type, x, y, rot) {
     if (type !== 'nourish') return null;
     return { type: 'rect', kind: 'nourish', x, y, w: ghostSize, h: ghostSize * 0.6,
